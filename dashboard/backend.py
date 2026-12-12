@@ -1279,7 +1279,7 @@ def builtin_camera_indices(max_age: float = 2.0) -> set[int]:
 class CameraManager:
     """Three independent UVC camera readers with MJPEG snapshots."""
 
-    def __init__(self, config: dict[str, int] | None = None, demo: bool = False) -> None:
+    def __init__(self, config: dict[str, int | str] | None = None, demo: bool = False) -> None:
         self.lock = threading.RLock()
         # Config values are camera *names* ("HD Pro Webcam C920"), not indices:
         # macOS reshuffles OpenCV indices when cameras are replugged, so an
@@ -1544,12 +1544,20 @@ class CameraManager:
                 continue
             # Resolve *and reserve* under the same lock: two channels that share
             # a device name ("HD Camera") must never both grab the same camera.
+            #
+            # 设备路径（/dev/v4l/by-path/...）不需要解析：它本身就绑定了物理端口，
+            # 而两个同型号的腕部相机连 by-id 都会撞车（没有唯一序列号）。
+            path_mode = _is_device_path(dev_name)
             with self.lock:
-                taken = {idx for other, idx in self._active_index.items()
-                         if other != name and idx is not None}
-                index = self.resolve_index(str(dev_name), taken)
-                if index is not None:
+                if path_mode:
+                    index = str(dev_name).strip()
                     self._active_index[name] = index
+                else:
+                    taken = {idx for other, idx in self._active_index.items()
+                             if other != name and idx is not None}
+                    index = self.resolve_index(str(dev_name), taken)
+                    if index is not None:
+                        self._active_index[name] = index
             if index is None:
                 with self.lock:
                     self.info[name].update(status="not found",
@@ -1557,7 +1565,7 @@ class CameraManager:
                     self._active_index[name] = None
                 self._stop.wait(2.0)
                 continue
-            if int(index) in builtin_camera_indices(max_age=0.2):
+            if not path_mode and int(index) in builtin_camera_indices(max_age=0.2):
                 with self.lock:
                     self.info[name].update(status="blocked",
                                            error="built-in camera refused")
@@ -1565,8 +1573,8 @@ class CameraManager:
                 self._stop.wait(2.0)
                 continue
             with self.lock:
-                self._active_index[name] = int(index)
-            cap = _open_capture(int(index))
+                self._active_index[name] = index if path_mode else int(index)
+            cap = _open_capture(_capture_target(index))
             if not cap.isOpened():
                 with self.lock:
                     self.info[name].update(status="not found", error="cannot open index")
@@ -1702,9 +1710,31 @@ def list_serial_ports() -> list[dict[str, str]]:
     return out
 
 
-def _open_capture(index: int):
+def _is_device_path(value) -> bool:
+    """True for /dev/... 形式的设备路径（区别于名字和 OpenCV 索引）。"""
+    text = str(value).strip()
+    return text.startswith("/dev/")
+
+
+def _capture_target(value):
+    """相机标识：纯数字当作 OpenCV 索引，其余当作设备路径。
+
+    Linux 上 /dev/videoN 的编号会随插拔重排，而两个同型号的腕部相机连
+    by-id 都会撞车（没有唯一序列号）。用 /dev/v4l/by-path/... 按物理端口
+    绑定才是稳定的，所以这里必须允许传路径。
+    """
+    if isinstance(value, int):
+        return value
+    text = str(value).strip()
+    return int(text) if text.isdigit() else text
+
+
+def _open_capture(index):
     """Open a UVC camera; AVFoundation is more reliable on macOS than default."""
     import cv2
+    if isinstance(index, str):
+        # 设备路径：直接交给 V4L2 后端
+        return cv2.VideoCapture(index)
     if sys.platform == "darwin":
         cap = cv2.VideoCapture(index, cv2.CAP_AVFOUNDATION)
         if cap.isOpened():

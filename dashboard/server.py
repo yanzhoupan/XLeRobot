@@ -125,7 +125,23 @@ def _ws_origin_allowed(origin: str | None) -> bool:
     return _is_local_host(host)
 
 
-def parse_cameras(spec: str) -> dict[str, int]:
+def auto_serial_ports() -> tuple[str, str] | None:
+    """自动找出两块舵机板。
+
+    优先用 udev 稳定符号链接（按序列号绑定，插哪个口都对）；没有链接时，
+    只有当检测到正好两个串口才敢猜，否则宁可让用户手填，避免把底盘指令
+    发到手臂总线上。
+    """
+    a, b = Path("/dev/xlerobot_a"), Path("/dev/xlerobot_b")
+    if a.exists() and b.exists():
+        return str(a), str(b)
+    ports = sorted(p["device"] for p in list_serial_ports())
+    if len(ports) == 2:
+        return ports[0], ports[1]
+    return None
+
+
+def parse_cameras(spec: str) -> dict[str, int | str]:
     # Verified on 2026-11-30 with all three USB cameras on separate buses:
     # #2 = Logitech C920 (head), #0/#1 = the two Sunplus wrist cameras.
     # Index order changes when cameras are replugged/rebooted -- re-check with
@@ -136,11 +152,11 @@ def parse_cameras(spec: str) -> dict[str, int]:
         if not part:
             continue
         name, _, value = part.partition("=")
-        if name.strip() in out:
-            try:
-                out[name.strip()] = int(value)
-            except ValueError:
-                pass
+        key, val = name.strip(), value.strip()
+        if key not in out or not val:
+            continue
+        # 纯数字 = OpenCV 索引；其余 = 设备路径（/dev/v4l/by-path/...）
+        out[key] = int(val) if val.isdigit() else val
     return out
 
 
@@ -305,19 +321,31 @@ class Service:
                     port1 = (data.get("port1") or self.port1 or "").strip()
                     port2 = (data.get("port2") or self.port2 or "").strip()
                     known = [p["device"] for p in list_serial_ports()]
+                    auto_note = ""
                     if not port1 or not port2:
-                        raise RuntimeError(
-                            "连接需要 Port A 和 Port B 两个串口：A=左臂+头（8 舵机），"
-                            "B=右臂+轮（9 舵机）。请在连接面板填写；当前检测到: "
-                            f"{known or '无'}")
-                    missing = [p for p in (port1, port2) if p not in known]
+                        auto = auto_serial_ports()
+                        if auto is None:
+                            raise RuntimeError(
+                                "自动识别不到两块舵机板：A=左臂+头（8 舵机），"
+                                "B=右臂+轮（9 舵机）。请在连接面板填写；当前检测到: "
+                                f"{known or '无'}")
+                        port1, port2 = auto
+                        self.port1, self.port2 = port1, port2
+                        auto_note = f"（自动识别：A={port1}  B={port2}）"
+                    missing = [p for p in (port1, port2)
+                               if p not in known and not Path(p).exists()]
                     if missing:
                         raise RuntimeError(
                             f"串口不存在或已掉线: {missing}；当前检测到: {known or '无'}")
-                    await asyncio.to_thread(self.backend.connect, port1, port2,
-                                            data.get("robot_id") or self.robot_id)
-                    out.append({"type": "connect_result", "ok": True,
-                                "message": "connected"})
+                    if self.backend.connected:
+                        # 重复点"连接"不该报错：启动时已经自动连上，这里是幂等的
+                        out.append({"type": "connect_result", "ok": True,
+                                    "message": "已经连接，无需重复操作"})
+                    else:
+                        await asyncio.to_thread(self.backend.connect, port1, port2,
+                                                data.get("robot_id") or self.robot_id)
+                        out.append({"type": "connect_result", "ok": True,
+                                    "message": "connected" + auto_note})
                 self.broadcast_state()
             elif kind == "disconnect":
                 await asyncio.to_thread(self.backend.disconnect)
@@ -671,17 +699,23 @@ def main(argv: list[str] | None = None) -> int:
 
     demo = args.demo
     cal_sim = bool(args.cal_sim or demo)
-    if not demo and not args.port1:
-        print("no --port1 given and no --demo; starting idle. "
-              "Use the Connect panel or pass --port1/--port2.")
+    port1, port2 = args.port1, args.port2
+    if not demo and (not port1 or not port2):
+        auto = auto_serial_ports()
+        if auto:
+            port1, port2 = auto
+            print(f"auto-detected serial ports: A={port1}  B={port2}")
+        else:
+            print("no --port1/--port2 and no --demo; starting idle. "
+                  "Use the Connect panel or pass --port1/--port2.")
     cameras = parse_cameras(args.cameras) if args.cameras else None
     service = Service(demo=demo, cameras=cameras,
-                      port1=args.port1, port2=args.port2, robot_id=args.robot_id,
+                      port1=port1, port2=port2, robot_id=args.robot_id,
                       cal_sim=cal_sim)
     if args.calibration_dir and not demo:
         service.backend.calibration_dir = Path(args.calibration_dir).expanduser()
 
-    service.auto_connect = bool(args.auto_connect and not demo and args.port1 and args.port2)
+    service.auto_connect = bool(args.auto_connect and not demo and port1 and port2)
     app = create_app(service)
 
     mode = "DEMO" if demo else ("real robot" if service.auto_connect else "idle")

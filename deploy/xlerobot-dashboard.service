@@ -12,7 +12,13 @@ Environment=PYTHONUNBUFFERED=1
 # USB 枚举比服务启动慢：等两个串口符号链接都出现（最多 60 秒）
 ExecStartPre=/bin/sh -c 'i=0; while [ $i -lt 60 ]; do [ -e /dev/xlerobot_a ] && [ -e /dev/xlerobot_b ] && exit 0; i=$((i+1)); sleep 1; done; echo servo-buses-missing; exit 1'
 
-ExecStart=/home/andrew/miniforge3/envs/xlerobot/bin/python dashboard/server.py --host 0.0.0.0 --port 8090 --port1 /dev/xlerobot_a --port2 /dev/xlerobot_b --auto-connect
+# 串口不写死：服务端自动识别 /dev/xlerobot_a、/dev/xlerobot_b
+# 相机用 by-path（按物理 USB 端口绑定）：两个腕部相机同型号，
+# by-id 会撞车（没有唯一序列号），而 /dev/videoN 会随插拔重排。
+# 2026-12-12 实测：hcd.0 的 1.3 口是左手腕，1.1 口是右手腕。
+ExecStart=/home/andrew/miniforge3/envs/xlerobot/bin/python dashboard/server.py \
+    --host 0.0.0.0 --port 8090 --auto-connect \
+    --cameras "head=/dev/v4l/by-path/platform-xhci-hcd.1-usb-0:1:1.0-video-index0,left=/dev/v4l/by-path/platform-xhci-hcd.0-usb-0:1.3:1.0-video-index0,right=/dev/v4l/by-path/platform-xhci-hcd.0-usb-0:1.1:1.0-video-index0"
 
 Restart=on-failure
 RestartSec=10

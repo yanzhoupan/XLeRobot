@@ -14,8 +14,9 @@ if pgrep -f 'dashboard/server\.py' >/dev/null; then
   sleep 1
 fi
 
+# 不写死串口：服务端会用 /dev/xlerobot_a、_b 自动识别。
 nohup "$P/python" -u dashboard/server.py --host 0.0.0.0 --port 8090 \
-  --port1 /dev/xlerobot_a --port2 /dev/xlerobot_b "$@" > "$HOME/dash.log" 2>&1 &
+  "$@" > "$HOME/dash.log" 2>&1 &
 
 for _ in $(seq 1 25); do
   sleep 1

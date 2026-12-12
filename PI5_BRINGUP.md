@@ -1275,6 +1275,38 @@ changed.setdefault(bus_key, {}).update(goals)
 
 ---
 
+### A.10 开机后 WiFi 连不上，但文件系统是好的
+
+**症状**：绿灯常亮、板子有电，但局域网里找不到（ARP 表里连 MAC 都没有）。
+重启、拔插电源都无效。
+
+**根因**：NetworkManager 里那条 WiFi 配置（`netplan-wlan0-Web404`）失效或被丢掉了。
+新的 cloud-init 配置不会自动重跑，所以它一直用不存在的配置去连。
+
+**修复**：让 cloud-init 重新应用一次网络配置。关键是**改对地方**——
+instance-id 来自内核命令行，不是 `meta-data`：
+
+```
+cmdline.txt:  ds=nocloud;i=<实例ID>        ← 改这里才有效
+meta-data:    instance-id: <实例ID>        ← 单独改这里无效
+```
+
+改完这两个地方（保持一致）开机，cloud-init 会重新生成
+`netplan-wlan0-<SSID>` 连接，一次就连上。
+
+> **教训**：只看「`diag.log` 没生成」不能推断「系统没启动」。
+> 如果触发机制本身没生效，脚本当然不会被调用。
+
+**同时要查供电**：
+
+```bash
+vcgencmd get_throttled
+```
+
+`0x50000` = bit16「曾欠压」+ bit18「曾降频」。
+开机瞬间的欠压足以让 brcmfmac 初始化失败，表现为「有电但没 WiFi」。
+这类间歇性故障会伪装成「WiFi 坏了」或「卡坏了」，实际是电源不够。
+
 ## 附录 B：Mac 与树莓派差异对照
 
 ### B.1 代码层面的差异
