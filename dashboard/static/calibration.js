@@ -41,7 +41,7 @@
   const state = {mock:MOCK, tab:params.get("tab") === "calibration" ? "calibration":"monitor",
     activated:false, connected:false, board:null, sim:MOCK, identifying:false, motors:new Map(), selected:null,
     recording:null, pending:null, busy:null, queue:[], queueTotal:0, results:{}, error:"",
-    viewer:null, viewerStatus:"idle", framing:"full", last3dJoint:null, viewerCalibCalls:0};
+    viewer:null, viewerStatus:"idle", framing:"full", last3dJoint:null, viewerCalibCalls:0, livePose:null};
   const esc = v => String(v == null ? "" : v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const num = (v,f) => v == null || !Number.isFinite(Number(v)) ? f : Number(v);
   const clamp = (v,a,b) => Math.max(a,Math.min(b,v));
@@ -129,6 +129,7 @@
     const count=motors.filter(m=>m.kind!=="velocity"&&["已写入","本次已验"].includes(chip(m)[0])).length;
     $("calListCount").textContent=count+"/14";$("calListBar").style.width=count/14*100+"%";
     renderCard(selected,locked); syncViewerCalibration();syncViewerStatus();sync3D(false);
+    renderTrim();
   }
   function renderCard(m,locked) {
     const card=$("calJointCard"), phase=mode(); card.dataset.state=phase;
@@ -400,6 +401,9 @@
   function sync3D(force) {
     const viewer = state.viewer;
     if (!viewer) return;
+    // 标定板未连接时 LivePose 正在用实时关节驱动 3D：这里不要再写离线/中位姿态覆盖它。
+    // 板子连上（state.connected）后 LivePose 自动停手，继续用 cal.* 快照（精度更高）。
+    if (!state.connected && state.livePose && state.livePose.isActive()) return;
     const joints = {};
     const known = (window.Robot3D && window.Robot3D.LEROBOT_TO_URDF) || null;
     for (const m of state.motors.values()) {
@@ -423,6 +427,96 @@
   }
 
   /* ---------------------------------------------------------------- 3D 模块 */
+
+  /* ---- 3D 目视对齐：URDF 零位（CAD）≠ 舵机标定零位（装机），
+     每个关节可能整体偏一个固定角度、甚至转反。这里对着真机调，
+     存 localStorage，两个页面共用；调完可「复制」导出固化到代码里。 ---- */
+  function trimTable() {
+    const R = window.Robot3D;
+    return (R && typeof R.getGlobalTrim === "function") ? R.getGlobalTrim() : {};
+  }
+
+  function applyTrim(name, patch) {
+    const R = window.Robot3D;
+    const viewer = state.viewer;
+    // setJointTrim 在 Robot3D.prototype 上（实例方法），不是构造器的静态属性
+    if (!R || !viewer || typeof viewer.setJointTrim !== "function") return;
+    const map = {};
+    map[name] = patch;
+    try { viewer.setJointTrim(map); } catch (err) { log("对齐表写入失败：" + err, "warn"); return; }
+    renderTrim();
+  }
+
+  function renderTrim() {
+    const box = $("calTrim");
+    if (!box) return;
+    const name = state.selected;
+    const label = box.querySelector("[data-trim='name']");
+    const val = box.querySelector("[data-trim='val']");
+    const inv = box.querySelector("[data-trim='invert']");
+    const t = name ? trimTable()[name] : null;
+    const ready = !!state.viewer && state.viewerStatus === "ready";
+    box.classList.toggle("is-muted", !name || !ready);
+    if (label) {
+      const m = name ? state.motors.get(name) : null;
+      label.textContent = m ? (m.cn + " · " + m.name) : (name || "先从左侧或模型里选一个关节");
+    }
+    if (val) val.textContent = t ? ((t.deg > 0 ? "+" : "") + t.deg + "°") : "0°";
+    if (inv) {
+      inv.classList.toggle("on", !!(t && t.invert));
+      inv.disabled = !name || !ready;
+    }
+  }
+
+  function ensureTrimPanel() {
+    const stage = $("calStage");
+    if (!stage || $("calTrim")) return;
+    const box = document.createElement("div");
+    box.id = "calTrim";
+    box.className = "cal-trim";
+    box.innerHTML =
+      '<div class="cal-trim-head"><b>3D 对齐</b><span data-trim="name">未选关节</span>' +
+      '<button type="button" data-trim-act="copy" title="复制对齐表 JSON">复制</button>' +
+      '<button type="button" data-trim-act="reset-all" title="清空全部偏移">全部复位</button></div>' +
+      '<div class="cal-trim-row">' +
+      '<button type="button" data-trim-act="deg" data-deg="-5">−5°</button>' +
+      '<button type="button" data-trim-act="deg" data-deg="-1">−1°</button>' +
+      '<span data-trim="val">0°</span>' +
+      '<button type="button" data-trim-act="deg" data-deg="1">＋1°</button>' +
+      '<button type="button" data-trim-act="deg" data-deg="5">＋5°</button>' +
+      '<button type="button" data-trim-act="invert">反转</button>' +
+      '<button type="button" data-trim-act="reset">清零</button>' +
+      '</div>' +
+      '<p class="cal-trim-hint">对着真机调：模型比真机转多了就按 −，转反了点「反转」。重启/刷新都记得住。</p>';
+    stage.appendChild(box);
+    box.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-trim-act]");
+      if (!btn || btn.disabled) return;
+      const act = btn.dataset.trimAct;
+      if (act === "copy") {
+        const json = JSON.stringify(trimTable(), null, 1);
+        const done = () => log("对齐表已复制：" + json, "ok");
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(json).then(done, () => log("对齐表：" + json, "info"));
+          } else { log("对齐表：" + json, "info"); }
+        } catch (_) { log("对齐表：" + json, "info"); }
+        return;
+      }
+      if (act === "reset-all") {
+        if (window.Robot3D && window.Robot3D.resetTrim) window.Robot3D.resetTrim();
+        renderTrim(); log("已清空 3D 对齐偏移", "info");
+        return;
+      }
+      const name = state.selected;
+      if (!name) return;
+      const cur = trimTable()[name] || { deg: 0, invert: false };
+      if (act === "deg") applyTrim(name, { deg: (cur.deg || 0) + Number(btn.dataset.deg) });
+      else if (act === "invert") applyTrim(name, { invert: !cur.invert });
+      else if (act === "reset") applyTrim(name, { deg: 0, invert: false });
+    });
+    renderTrim();
+  }
 
   function setViewerChip(text, cls) {
     const chip = $("calChip3d");
@@ -512,6 +606,22 @@
       const stage = $("calStage");
       if (stage) stage.classList.add("stage-ready");
       setViewerChip("3D 已加载", "ok");
+      // 标定板未连接时，用同一条 LivePose 管线让 3D 跟随真实机器人姿态；
+      // 板子连上后由 cal.* 快照接管（精度更高），两者二选一、不互相覆盖。
+      if (window.LivePose && typeof window.LivePose.attach === "function") {
+        try {
+          state.livePose = window.LivePose.attach(viewer, {
+            enabled: () => !state.connected,
+            status: false,   // 保留 unknown/draft 的幽灵材质语义
+            readOnly: false, // 标定页仍然可以点选关节
+            label: "calibration",
+          });
+        } catch (err) {
+          log("实时姿态接入失败：" + err, "warn");
+        }
+      } else {
+        log("livepose.js 未加载：标定板未连接时 3D 不跟随实时姿态", "warn");
+      }
       syncViewerCalibration(true);
       syncViewerStatus();
       sync3D(true);
@@ -526,6 +636,7 @@
         try { state.framing = viewer.getFraming() || state.framing; } catch (_) {}
       }
       ensureFramingButton();
+      ensureTrimPanel();
       log("3D 模型已加载（window.Robot3D）", "ok");
       updateDebug();
     } catch (err) {

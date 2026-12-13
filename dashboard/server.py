@@ -31,6 +31,7 @@ import ipaddress
 import json
 import os
 import socket
+import subprocess
 from contextlib import asynccontextmanager
 import sys
 import threading
@@ -44,7 +45,7 @@ sys.path.insert(0, str(HERE))
 
 import uvicorn  # noqa: E402
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect  # noqa: E402
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse  # noqa: E402
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 
 from backend import (
@@ -271,12 +272,21 @@ class Service:
     @staticmethod
     def _arm_result(data: dict, result: dict) -> dict:
         payload = {"type": "arm.result", "id": data.get("id"), **result}
+        if data.get("side"):
+            payload["side"] = data["side"]
         if not result.get("ok"):
             payload.pop("applied", None)
         return payload
 
     def _handle_arm(self, data: dict, kind: str) -> dict:
         """Handle one arm.* command; always answer with arm.result + id."""
+        # 每条指令自带 side：需要时先切臂，再执行。这样指令本身是自描述的，
+        # 不依赖界面先切一个全局开关（顺序错就动错手）。
+        side = str(data.get("side") or "").strip().lower()
+        if side in ("left", "right") and side != self.backend.arm_side:
+            switched = self.backend.set_arm_side(side)
+            if not switched.get("ok"):
+                return self._arm_result(data, switched)
         if kind == "arm.stop":
             return self._arm_result(data, self.backend.arm_stop())
         try:
@@ -350,6 +360,27 @@ class Service:
             elif kind == "disconnect":
                 await asyncio.to_thread(self.backend.disconnect)
                 self.broadcast_state()
+            elif kind == "poweroff":
+                # 需要 /etc/polkit-1/rules.d/49-xlerobot-poweroff.rules 授权
+                # （只允许 andrew 用户执行 power-off 这一个动作）。
+                # 先回一条消息，再延迟 1 秒关机，否则客户端收不到提示。
+                out.append({"type": "log", "level": "warn",
+                            "msg": "正在关机：等绿灯熄灭后再关闭 C300 电源"})
+
+                def _poweroff() -> None:
+                    try:
+                        proc = subprocess.run(["systemctl", "poweroff"],
+                                              capture_output=True, text=True, timeout=25)
+                        if proc.returncode != 0:
+                            detail = (proc.stderr or proc.stdout or "").strip()
+                            self.emit({"type": "log", "level": "error",
+                                       "msg": f"关机失败（rc={proc.returncode}）：{detail}"
+                                              " —— 检查 polkit 规则是否已安装"})
+                    except Exception as exc:  # noqa: BLE001 - 报给界面比静默好
+                        self.emit({"type": "log", "level": "error",
+                                   "msg": f"关机异常：{exc}"})
+
+                threading.Timer(1.0, _poweroff).start()
             elif kind == "joint":
                 self.backend.set_joint_pct(data["name"], float(data["pct"]))
             elif kind == "nudge":
@@ -630,6 +661,19 @@ def create_app(service: Service) -> FastAPI:
             service.clients.discard(ws)
             service._senders.pop(ws, None)
 
+    @app.get("/camera/{name}/snapshot")
+    async def camera_snapshot(name: str):
+        """单帧 JPEG。
+
+        MJPEG(<img src=/camera/x>) 在 iOS Safari 上会静默停住，只能刷新页面恢复。
+        手机端改用这个接口按帧拉取、画到 canvas，断线自动重连。
+        """
+        frame = service.cameras.frame(name)
+        if frame is None:
+            frame = placeholder_frame(name)
+        return Response(content=frame, media_type="image/jpeg",
+                        headers={"Cache-Control": "no-store, max-age=0"})
+
     @app.get("/camera/{name}")
     async def camera_stream(name: str):
         async def frames():
@@ -722,7 +766,11 @@ def main(argv: list[str] | None = None) -> int:
     if cal_sim and not demo:
         mode += " + CAL-SIM"
     print(f"\n  XLeRobot dashboard: http://{args.host}:{args.port}   ({mode})\n")
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    # timeout_graceful_shutdown：/camera/<name> 是无限 MJPEG 流，浏览器不主动断开时
+    # uvicorn 的优雅关闭会一直等这些连接，导致 systemctl restart 卡到 90 s 超时才被杀。
+    # 给 3 秒上限，让 SIGTERM 能在几秒内真正退出。
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning",
+                timeout_graceful_shutdown=3)
     return 0
 
 

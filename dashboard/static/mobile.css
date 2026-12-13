@@ -1,0 +1,121 @@
+/* 手机 / 平板适配。
+ *
+ * 桌面布局是「body 固定高度 + 内部滚动区域」，在触屏上会导致整页无法滑动，
+ * 而且相机区被压成 44vh、按钮只有 26px 高，手指很难点。
+ * 这里在窄屏/触屏下改成「整页自然滚动 + 单列 + 加大点击目标」。
+ */
+
+@media (max-width: 820px), (pointer: coarse) and (max-width: 1000px) {
+
+  /* --- 整页滚动，而不是内部滚动 --- */
+  html, body {
+    height: auto;
+    min-height: 100%;
+    overflow: visible;
+  }
+  body {
+    display: block;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  /* --- 顶栏：允许换行，按钮够大 --- */
+  .topbar {
+    position: sticky;
+    top: 0;
+    gap: 8px;
+    padding: 8px 10px;
+    min-height: 0;
+  }
+  .brand { font-size: 13px; }
+  .brand span { display: none; }
+  .topbar .actions { width: 100%; flex-wrap: wrap; gap: 6px; }
+
+  .btn { min-height: 40px; padding: 0 12px; font-size: 13px; }
+  .btn.small, .btn.tiny { min-height: 36px; height: auto; padding: 0 10px; font-size: 12.5px; }
+
+  /* --- 两个视图都改成自然高度 --- */
+  #viewMonitor,
+  #viewCalibration {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+    padding: 10px !important;
+  }
+  #viewMonitor > * + * { margin-top: 10px; }
+
+  /* --- 相机：横向滑动的卡片条（三张竖排会把页面拉太长）--- */
+  .cams {
+    flex: 0 0 auto !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  .cam-grid {
+    display: flex !important;
+    gap: 8px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scroll-snap-type: x mandatory;
+    -webkit-overflow-scrolling: touch;
+    height: auto !important;
+    padding-bottom: 6px;
+  }
+  .cam {
+    flex: 0 0 78vw;
+    height: auto !important;
+    aspect-ratio: 4 / 3;      /* 与 640x480 一致，避免拉伸变形 */
+    scroll-snap-align: start;
+  }
+  .cam img,
+  .cam canvas { touch-action: pan-x; }
+
+  /* --- 3D 姿态面板：固定一段高度，允许竖向滑动穿透 --- */
+  .pose-panel {
+    height: 240px !important;
+    flex: 0 0 auto !important;
+  }
+  .pose-body,
+  .mon-3d,
+  .mon-3d canvas { touch-action: pan-y; }
+
+  /* --- 关节分组单列 --- */
+  .groups { grid-template-columns: minmax(0, 1fr) !important; }
+
+  /* --- 方向盘铺满宽度、按钮加大 --- */
+  .dpad {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    grid-template-rows: repeat(3, 54px) !important;
+    width: 100%;
+  }
+  .dpad button {
+    font-size: 15px;
+    touch-action: manipulation;
+  }
+
+  /* --- 滑块/输入框更易操作 --- */
+  input[type=range] { height: 34px; }
+  input[type=range]::-webkit-slider-thumb {
+    width: 26px;
+    height: 26px;
+  }
+  /* iOS 上字号 <16px 的输入框会自动放大页面 */
+  input[type=text],
+  input[type=number],
+  select { font-size: 16px; }
+}
+
+/* 触屏上禁用 hover 造成的"粘住"效果 */
+@media (pointer: coarse) {
+  .btn:hover,
+  .dpad button:hover { background: var(--surface-2); color: var(--text-2); }
+  .btn.primary:hover { background: var(--accent); }
+  .btn.warn:hover { background: var(--warn-soft); }
+}
+
+/* camresilient.js 注入的 canvas：盖住原来的 <img> 占位 */
+.cam-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}

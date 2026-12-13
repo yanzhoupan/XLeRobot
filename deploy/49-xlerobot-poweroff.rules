@@ -1,0 +1,18 @@
+// 允许本机 andrew 用户执行「关机」这一个动作，其他电源操作（重启、休眠、
+// 混合睡眠）仍然需要密码。
+//
+// 安装：
+//   sudo cp 49-xlerobot-poweroff.rules /etc/polkit-1/rules.d/
+//   sudo systemctl restart polkit
+//
+// 为什么要它：dashboard 以 andrew 身份运行，网页上的「关机」按钮会调用
+// `systemctl poweroff`。没有这条规则就得每次输密码，按钮也就失去意义了。
+//
+// 注意：这里只放行 power-off，不放行 reboot / hibernate，也不放行任意
+// sudo 命令——权限范围刻意写到最小。
+polkit.addRule(function (action, subject) {
+  if (action.id == "org.freedesktop.login1.power-off" &&
+      subject.user == "andrew") {
+    return polkit.Result.YES;
+  }
+});

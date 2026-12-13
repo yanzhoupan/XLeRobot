@@ -10,13 +10,25 @@
   </link>
 
   <link name="chassis">
+    <!-- 真机底盘（照 IMG_2586 全身图）：白色 IKEA RÅSKOG 三层推车 + 原厂脚轮；
+         红色 0.3.0 打印结构固定在顶层托盘上（见 top_base_link）。 -->
     <visual>
       <origin xyz="-0.01668 0.502 0.515" rpy="1.5708 0 0" />
       <geometry>
         <mesh filename="meshes/xlerobot/assets/raskogbody.stl" scale="0.0009 0.001 0.0009" />
       </geometry>
       <material name="chassis_mat">
-        <color rgba="0.14902353 0.25098431 0.50196471 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
+      </material>
+    </visual>
+
+    <visual>
+      <origin xyz="0 0 0.33" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/xlerobot/assets/red_body.stl" scale="1 1 1" />
+      </geometry>
+      <material name="redbox_mat">
+        <color rgba="0.69 0.16 0.16 1.0"/>
       </material>
     </visual>
     <collision>
@@ -94,6 +106,11 @@
     </inertial>
   </link>
 
+  <!-- 底盘 = IKEA RASKOG 车体 + 3 个全向轮模块（轮子 + ST3215 + VersaHub + 驱动支架）。
+       实机拆掉了 RASKOG 原厂脚轮，所以这里不再有 chassis_geom_* / left_wheel / right_wheel；
+       3 个全向轮由 robot3d.js 按 MuJoCo 资产绘制（见 MUJOCO_WHEELS / MJ_* 常量），
+       位置校验见 tools/check_robot3d_model.py。 -->
+
   <link name="chassis_geom_1">
     <visual>
       <origin xyz="-0.01668 0.502 0.515" rpy="1.5708 0 0" />
@@ -101,7 +118,7 @@
         <mesh filename="meshes/xlerobot/assets/raskogwheel1.stl" scale="0.0009 0.001 0.0009" />
       </geometry>
       <material name="chassis_geom_1_mat">
-        <color rgba="0.50196471 0.50196471 0.50196471 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <inertial>
@@ -118,41 +135,13 @@
         <mesh filename="meshes/xlerobot/assets/raskogwheel2.stl" scale="0.0009 0.001 0.0009" />
       </geometry>
       <material name="chassis_geom_2_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <inertial>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <mass value="0" />
       <inertia ixx="0.1" ixy="0" ixz="0" iyy="0.1" iyz="0" izz="0.1" />
-    </inertial>
-  </link>
-
-  <link name="left_wheel">
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <cylinder radius="0.05" length="0.04" />
-      </geometry>
-    </collision>
-    <inertial>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <mass value="1" />
-      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01" />
-    </inertial>
-  </link>
-
-  <link name="right_wheel">
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <cylinder radius="0.05" length="0.04" />
-      </geometry>
-    </collision>
-    <inertial>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <mass value="1" />
-      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01" />
     </inertial>
   </link>
 
@@ -177,7 +166,7 @@
         <mesh filename="meshes/xlerobot/assets/Base_Motor.stl" />
       </geometry>
       <material name="Base_geom_1_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <collision>
@@ -200,7 +189,7 @@
         <mesh filename="meshes/xlerobot/assets/Rotation_Pitch.stl" />
       </geometry>
       <material name="Rotation_Pitch_mat">
-        <color rgba="0.30196471 0.30196471 0.30196471 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <collision>
@@ -223,7 +212,7 @@
         <mesh filename="meshes/xlerobot/assets/Rotation_Pitch_Motor.stl" />
       </geometry>
       <material name="Rotation_Pitch_geom_1_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <collision>
@@ -246,7 +235,7 @@
         <mesh filename="meshes/xlerobot/assets/Upper_Arm.stl" />
       </geometry>
       <material name="Upper_Arm_mat">
-        <color rgba="0.30196471 0.30196471 0.30196471 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <collision>
@@ -269,7 +258,7 @@
         <mesh filename="meshes/xlerobot/assets/Upper_Arm_Motor.stl" />
       </geometry>
       <material name="Upper_Arm_geom_1_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <collision>
@@ -292,7 +281,7 @@
         <mesh filename="meshes/xlerobot/assets/Lower_Arm.stl" />
       </geometry>
       <material name="Lower_Arm_mat">
-        <color rgba="0.30196471 0.30196471 0.30196471 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <collision>
@@ -315,7 +304,7 @@
         <mesh filename="meshes/xlerobot/assets/Lower_Arm_Motor.stl" />
       </geometry>
       <material name="Lower_Arm_geom_1_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <collision>
@@ -338,7 +327,7 @@
         <mesh filename="meshes/xlerobot/assets/Wrist_Pitch_Roll.stl" />
       </geometry>
       <material name="Wrist_Pitch_Roll_mat">
-        <color rgba="0.30196471 0.30196471 0.30196471 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <collision>
@@ -361,7 +350,7 @@
         <mesh filename="meshes/xlerobot/assets/Wrist_Pitch_Roll_Motor.stl" />
       </geometry>
       <material name="Wrist_Pitch_Roll_geom_1_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <collision>
@@ -384,7 +373,7 @@
         <mesh filename="meshes/xlerobot/assets/Fixed_Jaw.stl" />
       </geometry>
       <material name="Fixed_Jaw_mat">
-        <color rgba="0.30196471 0.30196471 0.30196471 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <collision>
@@ -413,7 +402,7 @@
         <mesh filename="meshes/xlerobot/assets/Fixed_Jaw_Motor.stl" />
       </geometry>
       <material name="Fixed_Jaw_geom_1_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <inertial>
@@ -430,7 +419,7 @@
         <mesh filename="meshes/xlerobot/assets/Moving_Jaw.stl" />
       </geometry>
       <material name="Moving_Jaw_mat">
-        <color rgba="0.30196471 0.30196471 0.30196471 1.00000000"/>
+        <color rgba="0.95 0.82 0.18 1.0"/>
       </material>
     </visual>
     <collision>
@@ -465,7 +454,7 @@
         <mesh filename="meshes/xlerobot/assets/XLeRobot_camera1.stl" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="Right_Arm_Camera_mat">
-        <color rgba="0.30196471 0.30196471 0.30196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <inertial>
@@ -482,7 +471,7 @@
         <mesh filename="meshes/xlerobot/assets/XLeRobot_camera2.stl" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="Right_Arm_Camera_geom_1_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <inertial>
@@ -513,7 +502,7 @@
         <mesh filename="meshes/xlerobot/assets/Base_Motor.stl" />
       </geometry>
       <material name="Base_2_geom_1_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <collision>
@@ -536,7 +525,7 @@
         <mesh filename="meshes/xlerobot/assets/Rotation_Pitch.stl" />
       </geometry>
       <material name="Rotation_Pitch_2_mat">
-        <color rgba="0.30196471 0.30196471 0.30196471 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <collision>
@@ -559,7 +548,7 @@
         <mesh filename="meshes/xlerobot/assets/Rotation_Pitch_Motor.stl" />
       </geometry>
       <material name="Rotation_Pitch_2_geom_1_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <collision>
@@ -582,7 +571,7 @@
         <mesh filename="meshes/xlerobot/assets/Upper_Arm.stl" />
       </geometry>
       <material name="Upper_Arm_2_mat">
-        <color rgba="0.30196471 0.30196471 0.30196471 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <collision>
@@ -605,7 +594,7 @@
         <mesh filename="meshes/xlerobot/assets/Upper_Arm_Motor.stl" />
       </geometry>
       <material name="Upper_Arm_2_geom_1_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <collision>
@@ -628,7 +617,7 @@
         <mesh filename="meshes/xlerobot/assets/Lower_Arm.stl" />
       </geometry>
       <material name="Lower_Arm_2_mat">
-        <color rgba="0.30196471 0.30196471 0.30196471 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <collision>
@@ -651,7 +640,7 @@
         <mesh filename="meshes/xlerobot/assets/Lower_Arm_Motor.stl" />
       </geometry>
       <material name="Lower_Arm_2_geom_1_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <collision>
@@ -674,7 +663,7 @@
         <mesh filename="meshes/xlerobot/assets/Wrist_Pitch_Roll.stl" />
       </geometry>
       <material name="Wrist_Pitch_Roll_2_mat">
-        <color rgba="0.30196471 0.30196471 0.30196471 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <collision>
@@ -697,7 +686,7 @@
         <mesh filename="meshes/xlerobot/assets/Wrist_Pitch_Roll_Motor.stl" />
       </geometry>
       <material name="Wrist_Pitch_Roll_2_geom_1_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <collision>
@@ -720,7 +709,7 @@
         <mesh filename="meshes/xlerobot/assets/Fixed_Jaw.stl" />
       </geometry>
       <material name="Fixed_Jaw_2_mat">
-        <color rgba="0.30196471 0.30196471 0.30196471 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <collision>
@@ -749,7 +738,7 @@
         <mesh filename="meshes/xlerobot/assets/Fixed_Jaw_Motor.stl" />
       </geometry>
       <material name="Fixed_Jaw_2_geom_1_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <inertial>
@@ -766,7 +755,7 @@
         <mesh filename="meshes/xlerobot/assets/Moving_Jaw.stl" />
       </geometry>
       <material name="Moving_Jaw_2_mat">
-        <color rgba="0.30196471 0.30196471 0.30196471 1.00000000"/>
+        <color rgba="0.95 0.82 0.18 1.0"/>
       </material>
     </visual>
     <collision>
@@ -801,7 +790,7 @@
         <mesh filename="meshes/xlerobot/assets/XLeRobot_camera1.stl" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="Left_Arm_Camera_mat">
-        <color rgba="0.30196471 0.30196471 0.30196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <inertial>
@@ -818,7 +807,7 @@
         <mesh filename="meshes/xlerobot/assets/XLeRobot_camera2.stl" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="Left_Arm_Camera_geom_1_mat">
-        <color rgba="0.10196471 0.10196471 0.10196471 1.00000000"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <inertial>
@@ -837,7 +826,7 @@
         <mesh filename="meshes/xlerobot/assets/xl030/topbase_mast.stl" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="topbase_mast_mat">
-        <color rgba="0.2196078 0.2313726 0.2509804 1.0"/>
+        <color rgba="0.69 0.16 0.16 1.0"/>
       </material>
     </visual>
     <visual>
@@ -845,17 +834,17 @@
       <geometry>
         <mesh filename="meshes/xlerobot/assets/xl030/topbase_plate.stl" scale="0.001 0.001 0.001" />
       </geometry>
+      <material name="topbase_plate_mat">
+        <color rgba="0.69 0.16 0.16 1.0"/>
+      </material>
+    </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
         <mesh filename="meshes/xlerobot/assets/xl030/mast_spacer.stl" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="mast_spacer_mat">
-        <color rgba="0.1019608 0.1098039 0.1215686 1.0"/>
-      </material>
-    </visual>
-      <material name="topbase_plate_mat">
-        <color rgba="0.1215686 0.1294118 0.1411765 1.0"/>
+        <color rgba="0.12 0.12 0.13 1.0"/>
       </material>
     </visual>
     <visual>
@@ -864,7 +853,7 @@
         <mesh filename="meshes/xlerobot/assets/xl030/topbase_box.stl" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="topbase_box_mat">
-        <color rgba="0.1764706 0.1882353 0.2039216 1.0"/>
+        <color rgba="0.69 0.16 0.16 1.0"/>
       </material>
     </visual>
     <inertial>
@@ -881,7 +870,7 @@
         <mesh filename="meshes/xlerobot/assets/xl030/head_base_plate.stl" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="top_base_link_geom_1_mat">
-        <color rgba="0.2980392 0.3137255 0.3372549 1.0"/>
+        <color rgba="0.69 0.16 0.16 1.0"/>
       </material>
     </visual>
     <inertial>
@@ -908,7 +897,7 @@
         <mesh filename="meshes/xlerobot/assets/xl030/head_pan_bracket.stl" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="head_pan_link_geom_1_mat">
-        <color rgba="0.4627451 0.4823529 0.5098039 1.0"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <inertial>
@@ -925,7 +914,7 @@
         <mesh filename="meshes/xlerobot/assets/xl030/head_tilt_housing.stl" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="head_tilt_link_mat">
-        <color rgba="0.1921569 0.2039216 0.2235294 1.0"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <inertial>
@@ -936,15 +925,10 @@
   </link>
 
   <link name="head_tilt_link_geom_1">
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="meshes/xlerobot/assets/xl030/head_camera_fork.stl" scale="0.001 0.001 0.001" />
-      </geometry>
-      <material name="head_tilt_link_geom_1_mat">
-        <color rgba="0.5647059 0.5843137 0.6117647 1.0"/>
-      </material>
-    </visual>
+    <!-- C920 俯仰叉（obj84）暂时不画：3MF 的 build item 是打印摆放，拿不到装配变换，
+         手算的几种摆法要么让相机“搁”在叉子上、要么让叉板穿过机身和镜头
+         （实测 2.4 万顶点里 1.1 万落进相机包围盒）。等拿到真机头部的装配尺寸再补回来。
+         相机壳/镜头/俯仰座都在，缺的只是一个装饰性叉子。 -->
     <inertial>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <mass value="0" />
@@ -963,7 +947,7 @@
         <mesh filename="meshes/xlerobot/assets/xl030/head_camera_shell.stl" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="head_camera_shell_mat">
-        <color rgba="0.2862745 0.3019608 0.3254902 1.0"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
     <visual>
@@ -972,7 +956,7 @@
         <mesh filename="meshes/xlerobot/assets/xl030/head_camera_lens.stl" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="head_camera_lens_mat">
-        <color rgba="0.0313725 0.0470588 0.0705882 1.0"/>
+        <color rgba="0.05 0.06 0.08 1.0"/>
       </material>
     </visual>
     <inertial>
@@ -1004,6 +988,11 @@
     <origin xyz="0 0 0.38" rpy="0 0 0" />
   </joint>
 
+  <!-- 原 left_wheel_joint / right_wheel_joint（RASKOG 原厂脚轮）已删除：实机用 3 个全向轮模块。
+       全向轮自转不是 URDF joint，见 robot3d.js 的 omni_wheel_*_spin 节点
+       与 LEROBOT_TO_URDF 的 base_left/back/right_wheel 映射。 -->
+
+  <!-- arm mount spacing corrected to ±0.15 m (matches MuJoCo + official photos; was ±0.11) -->
   <joint name="fixed_chassis_geom_1" type="fixed">
     <parent link="chassis" />
     <child link="chassis_geom_1" />
@@ -1016,23 +1005,6 @@
     <origin xyz="0 0 0" rpy="0 0 0" />
   </joint>
 
-  <joint name="left_wheel_joint" type="continuous">
-    <parent link="chassis" />
-    <child link="left_wheel" />
-    <origin xyz="-0.15 0.225 -0.32" rpy="1.5707963 0 3.1415927" />
-    <axis xyz="0 0 1" />
-    <limit effort="0" velocity="0" />
-  </joint>
-
-  <joint name="right_wheel_joint" type="continuous">
-    <parent link="chassis" />
-    <child link="right_wheel" />
-    <origin xyz="-0.15 -0.225 -0.32" rpy="1.5707963 0 3.1415927" />
-    <axis xyz="0 0 1" />
-    <limit effort="0" velocity="0" />
-  </joint>
-
-  <!-- arm mount spacing corrected to ±0.15 m (matches MuJoCo + official photos; was ±0.11) -->
   <joint name="fixed_Base" type="fixed">
     <parent link="chassis" />
     <child link="Base" />
@@ -1050,7 +1022,7 @@
     <child link="Rotation_Pitch" />
     <origin xyz="0 -0.0452 0.0165" rpy="1.5708 0 0" />
     <axis xyz="0 -1 0" />
-    <limit lower="-2.16" upper="2.16" effort="3.35" velocity="0" />
+    <limit lower="-2.057743" upper="2.057743" effort="3.35" velocity="0" />
     <dynamics damping="0.6" friction="0.052" />
   </joint>
 
@@ -1065,7 +1037,7 @@
     <child link="Upper_Arm" />
     <origin xyz="0 0.1025 0.0306" rpy="1.5708 0 0" />
     <axis xyz="-1 0 0" />
-    <limit lower="-0.22" upper="3.37" effort="3.35" velocity="0" />
+    <limit lower="-0.266322" upper="3.416322" effort="3.35" velocity="0" />
     <dynamics damping="0.6" friction="0.052" />
   </joint>
 
@@ -1080,7 +1052,7 @@
     <child link="Lower_Arm" />
     <origin xyz="0 0.11257 0.028" rpy="-1.5708 0 0" />
     <axis xyz="1 0 0" />
-    <limit lower="-0.22" upper="3.14" effort="3.35" velocity="0" />
+    <limit lower="-0.243441" upper="3.163441" effort="3.35" velocity="0" />
     <dynamics damping="0.6" friction="0.052" />
   </joint>
 
@@ -1095,7 +1067,7 @@
     <child link="Wrist_Pitch_Roll" />
     <origin xyz="0 0.0052 0.1349" rpy="-1.5708 0 0" />
     <axis xyz="1 0 0" />
-    <limit lower="-1.6580628" upper="1.6580627" effort="3.35" velocity="0" />
+    <limit lower="-1.790708" upper="1.790708" effort="3.35" velocity="0" />
     <dynamics damping="0.6" friction="0.052" />
   </joint>
 
@@ -1110,7 +1082,7 @@
     <child link="Fixed_Jaw" />
     <origin xyz="0 -0.0601 0" rpy="0 1.5707927 0" />
     <axis xyz="0 -1 0" />
-    <limit lower="-2.7438473" upper="2.8412063" effort="3.35" velocity="0" />
+    <limit lower="-2.870384" upper="2.967743" effort="3.35" velocity="0" />
     <dynamics damping="0.6" friction="0.052" />
   </joint>
 
@@ -1125,7 +1097,7 @@
     <child link="Moving_Jaw" />
     <origin xyz="-0.0202 -0.0244 0" rpy="3.1415854 -0.0000014 2.9531853" />
     <axis xyz="0 0 1" />
-    <limit lower="-0.374533" upper="1.7453292" effort="10" velocity="0" />
+    <limit lower="-0.382743" upper="1.753540" effort="10" velocity="0" />
     <dynamics damping="0.6" friction="0.052" />
   </joint>
 
@@ -1158,7 +1130,7 @@
     <child link="Rotation_Pitch_2" />
     <origin xyz="0 -0.0452 0.0165" rpy="1.5708 0 0" />
     <axis xyz="0 -1 0" />
-    <limit lower="-2.16" upper="2.16" effort="3.35" velocity="0" />
+    <limit lower="-2.103994" upper="2.103994" effort="3.35" velocity="0" />
     <dynamics damping="0.6" friction="0.052" />
   </joint>
 
@@ -1173,7 +1145,7 @@
     <child link="Upper_Arm_2" />
     <origin xyz="0 0.1025 0.0306" rpy="1.5708 0 0" />
     <axis xyz="-1 0 0" />
-    <limit lower="-0.22" upper="3.37" effort="3.35" velocity="0" />
+    <limit lower="-0.225307" upper="3.375307" effort="3.35" velocity="0" />
     <dynamics damping="0.6" friction="0.052" />
   </joint>
 
@@ -1188,7 +1160,7 @@
     <child link="Lower_Arm_2" />
     <origin xyz="0 0.11257 0.028" rpy="-1.5708 0 0" />
     <axis xyz="1 0 0" />
-    <limit lower="-0.22" upper="3.14" effort="3.35" velocity="0" />
+    <limit lower="-0.290565" upper="3.210565" effort="3.35" velocity="0" />
     <dynamics damping="0.6" friction="0.052" />
   </joint>
 
@@ -1203,7 +1175,7 @@
     <child link="Wrist_Pitch_Roll_2" />
     <origin xyz="0 0.0052 0.1349" rpy="-1.5708 0 0" />
     <axis xyz="1 0 0" />
-    <limit lower="-1.6580628" upper="1.6580627" effort="3.35" velocity="0" />
+    <limit lower="-1.860521" upper="1.860521" effort="3.35" velocity="0" />
     <dynamics damping="0.6" friction="0.052" />
   </joint>
 
@@ -1218,7 +1190,7 @@
     <child link="Fixed_Jaw_2" />
     <origin xyz="0 -0.0601 0" rpy="0 1.5707927 0" />
     <axis xyz="0 -1 0" />
-    <limit lower="-2.7438473" upper="2.8412063" effort="3.35" velocity="0" />
+    <limit lower="-2.953287" upper="3.050646" effort="3.35" velocity="0" />
     <dynamics damping="0.6" friction="0.052" />
   </joint>
 
@@ -1233,7 +1205,7 @@
     <child link="Moving_Jaw_2" />
     <origin xyz="-0.0202 -0.0244 0" rpy="3.1415854 -0.0000014 2.9531853" />
     <axis xyz="0 0 1" />
-    <limit lower="-0.374533" upper="1.7453292" effort="10" velocity="0" />
+    <limit lower="-0.445575" upper="1.816371" effort="10" velocity="0" />
     <dynamics damping="0.6" friction="0.052" />
   </joint>
 
@@ -1318,7 +1290,7 @@
         <mesh filename="meshes/xlerobot/assets/xl030/arm_cup_bracket_L.stl" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="ArmCup_mat">
-        <color rgba="0.12 0.12 0.12 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
   </link>
@@ -1335,7 +1307,7 @@
         <mesh filename="meshes/xlerobot/assets/xl030/arm_cup_bracket_R.stl" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="ArmCup_mat">
-        <color rgba="0.12 0.12 0.12 1.00000000"/>
+        <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
   </link>

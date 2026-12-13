@@ -72,10 +72,13 @@
     head_motor_1: 'head_pan_joint',
     head_motor_2: 'head_tilt_joint',
 
-    // 轮子：URDF 只有左右两个轮关节（continuous，仅装饰）；没有后轮关节。
-    base_left_wheel: 'left_wheel_joint',
-    base_back_wheel: null,
-    base_right_wheel: 'right_wheel_joint'
+    // 轮子：3 个全向轮模块的自转不是 URDF joint（URDF 里没有轮子 link），
+    // robot3d.js 在 _buildWheelAssembly() 里按 MuJoCo 资产搭出来，并注册 3 个
+    // 同名虚拟关节（omni_wheel_*_spin），所以这里可以安全映射；顺序与
+    // calibration/base.json 的 angles_deg [150, -90, 30] 一致。
+    base_left_wheel: 'omni_wheel_150_spin',
+    base_back_wheel: 'omni_wheel_m90_spin',
+    base_right_wheel: 'omni_wheel_30_spin'
   };
 
   // URDF 关节名 -> LeRobot 关节名（反查）
@@ -114,8 +117,7 @@
     Wrist_Pitch_L: 0.12, Wrist_Roll_L: 0.10, Jaw_L: 0.075,
     Rotation_R: 0.16, Pitch_R: 0.15, Elbow_R: 0.14,
     Wrist_Pitch_R: 0.12, Wrist_Roll_R: 0.10, Jaw_R: 0.075,
-    head_pan_joint: 0.055, head_tilt_joint: 0.045,
-    left_wheel_joint: 0.18, right_wheel_joint: 0.18
+    head_pan_joint: 0.055, head_tilt_joint: 0.045
   };
 
   // 聚焦（focusJoint）时的相机距离（米）；建关节/部件尺寸给值。
@@ -124,8 +126,7 @@
     Wrist_Pitch_L: 0.52, Wrist_Roll_L: 0.46, Jaw_L: 0.40,
     Rotation_R: 0.78, Pitch_R: 0.72, Elbow_R: 0.64,
     Wrist_Pitch_R: 0.52, Wrist_Roll_R: 0.46, Jaw_R: 0.40,
-    head_pan_joint: 0.70, head_tilt_joint: 0.58,
-    left_wheel_joint: 0.75, right_wheel_joint: 0.75
+    head_pan_joint: 0.70, head_tilt_joint: 0.58
   };
 
   // “上半身”取景包含的 link（双臂 + 头部 + 肩座；不含 RASKOG 底盘下部）
@@ -434,6 +435,8 @@
 
     this.container = container;
     this.baseUrl = opts.baseUrl || defaultBaseUrl();
+    this._trim = {};
+    if (Robot3D._viewers && Robot3D._viewers.indexOf(this) < 0) Robot3D._viewers.push(this);
     this.calibration = {};
     Object.keys(DEFAULT_CALIBRATION).forEach(function (k) {
       var c = DEFAULT_CALIBRATION[k];
@@ -639,6 +642,12 @@
           }
           self._buildScene();
           self._ready = true;
+          // 目视对齐表：进页面就用上（localStorage 里持久化的那份）
+          try {
+            self._trim = {};
+            var savedTrim = Robot3D.loadTrim();
+            Object.keys(savedTrim).forEach(function (k) { self._trim[k] = savedTrim[k]; });
+          } catch (_) { self._trim = self._trim || {}; }
           self._progress(1, 1, '就绪');
           if (self._pendingJoints) {
             var pending = self._pendingJoints;
@@ -902,7 +911,62 @@
     var angle = (calSpan <= 0 || urdfSpan <= 0)
       ? urdfMid
       : urdfMid + (rawAdj - calMid) * urdfSpan / calSpan;
-    return clamp(angle, lo, hi);
+    return clamp(this._applyTrim(rec.lrName, angle, lo, hi), lo, hi);
+  };
+
+  /* ---------------- 5.4b 目视对齐（trim） ----------------
+   * URDF 的零位来自 CAD，舵机标定的零位来自装机实测，两者不是同一个基准：
+   * 有的关节整体偏一个固定角度，有的干脆转反。这里给每个关节留两个自由度
+   * （固定角度偏移 + 是否反向），在 3D 里调、存 localStorage，调好后可导出固化。
+   * 输入 {lerobotName: {deg:number, invert:bool}}；缺省 = 不偏移、不反向。
+   */
+  Robot3D.prototype._applyTrim = function (lrName, angle, lo, hi) {
+    if (!lrName) return angle;
+    var trim = (this._trim && this._trim[lrName]) || null;
+    if (!trim) return angle;
+    var out = angle;
+    if (trim.invert) out = (lo + hi) - out;   // 绕限位中点镜像 = 转动方向反过来
+    if (isNum(trim.deg)) out += trim.deg * Math.PI / 180;
+    return out;
+  };
+
+  /** 设置/合并目视对齐表；返回生效后的完整表。会影响所有已创建的 viewer。 */
+  Robot3D.prototype.setJointTrim = function (map) {
+    if (!map || typeof map !== 'object') return this.getJointTrim();
+    if (!this._trim) this._trim = {};
+    var self = this;
+    Object.keys(map).forEach(function (name) {
+      var t = map[name];
+      if (t === null || t === undefined) { delete self._trim[name]; return; }
+      var cur = self._trim[name] || { deg: 0, invert: false };
+      if (isNum(t.deg)) cur.deg = Math.round(t.deg * 10) / 10;
+      if (typeof t.invert === 'boolean') cur.invert = t.invert;
+      if (!cur.deg && !cur.invert) delete self._trim[name];
+      else self._trim[name] = cur;
+    });
+    Robot3D.setGlobalTrim(this._trim);      // 广播给其它 viewer 并持久化
+    return this.getJointTrim();
+  };
+
+  Robot3D.prototype.getJointTrim = function () {
+    var copy = {};
+    var src = this._trim || {};
+    Object.keys(src).forEach(function (k) { copy[k] = { deg: src[k].deg, invert: !!src[k].invert }; });
+    return copy;
+  };
+
+  /** 把对齐表应用到某个 viewer（不改全局）。 */
+  Robot3D.prototype._applyTrimTable = function (table) {
+    this._trim = {};
+    var src = table || {};
+    var self = this;
+    Object.keys(src).forEach(function (k) {
+      var t = src[k] || {};
+      if (!isNum(t.deg) && typeof t.invert !== 'boolean') return;
+      self._trim[k] = { deg: isNum(t.deg) ? t.deg : 0, invert: !!t.invert };
+    });
+    if (this._lastRaw) this.setJoints(this._lastRaw);
+    return this;
   };
 
   Robot3D.prototype._applyDefaultPose = function () {
@@ -1034,6 +1098,36 @@
     this._wheels = wheels;
     this._wheelSpeeds = [0, 0, 0];
     this._wheelAssemblyFrame = mjFrame;
+
+    // 把 3 个轮子的自转注册成"虚拟关节"：这样 LEROBOT_TO_URDF 里的
+    // base_left_wheel / base_back_wheel / base_right_wheel 有真实落点，
+    // setJoints()/getAngle()/selectJoint() 走同一套代码，不会告警。
+    // 它们不进 _movableJoints：getJointAngles() 仍然只返回 16 个臂/头关节，
+    // 不改变对外契约（标定上报只关心那 16 个）。
+    var WHEEL_SPIN_JOINTS = ['omni_wheel_150_spin', 'omni_wheel_m90_spin', 'omni_wheel_30_spin'];
+    var WHEEL_LR_NAMES = ['base_left_wheel', 'base_back_wheel', 'base_right_wheel'];
+    wheels.forEach(function (w, i) {
+      var rec = {
+        name: WHEEL_SPIN_JOINTS[i],
+        type: 'continuous',
+        parentLink: 'chassis',
+        childLink: null,
+        origin: { xyz: [0, 0, 0], rpy: [0, 0, 0] },
+        axis: new THREE.Vector3(0, 0, 1),
+        // raw 0..4095 线性映射到一整圈，与舵机连续旋转一致
+        lower: -Math.PI,
+        upper: Math.PI,
+        movable: true,
+        virtual: true,
+        lrName: WHEEL_LR_NAMES[i],
+        transformNode: w.spinNode,
+        jointNode: w.spinNode,
+        current: 0,
+        arc: null
+      };
+      self._jointByName[rec.name] = rec;
+      w.jointRec = rec;
+    });
   };
 
   /** 重新计算整机 / 上半身 fit bbox（姿态变化后可重算，默认取景用上半身） */
@@ -1306,7 +1400,7 @@
 
   /**
    * 按标定状态给关节连杆上材质：
-   *   calibrated -> 实心；draft -> 半透明琥珀；unknown -> 很淡的灰（幽灵）。
+   *   calibrated -> 实心；draft -> 半透明琥珀；unknown -> 轻微去饱和的实心灰（不透明）。
    * 输入 {lerobotName: 'calibrated'|'draft'|'unknown'}。
    */
   Robot3D.prototype.setJointStatus = function (statusById) {
@@ -1366,10 +1460,12 @@
       mat.opacity = 0.85;
       mat.color.copy(base).lerp(new THREE.Color(0x8a6a2a), 0.22);
     } else if (status === "unknown") {
-      mat.transparent = true;
-      mat.depthWrite = false;
-      mat.opacity = 0.5;
-      mat.color.copy(base).lerp(new THREE.Color(0x4a5563), 0.35);
+      // 未标定不等于"看不见"：保持不透明（实机是哑光件），只做轻微去饱和，
+      // 避免整机发灰发透、看不出形状。
+      mat.transparent = false;
+      mat.depthWrite = true;
+      mat.opacity = 1;
+      mat.color.copy(base).lerp(new THREE.Color(0x8e99a6), 0.18);
     } else {
       mat.transparent = false;
       mat.depthWrite = true;
@@ -1613,6 +1709,7 @@
     var axis = new THREE.Vector3(0, 0, 1);
     this._wheels.forEach(function (w) {
       w.spinNode.quaternion.setFromAxisAngle(axis, w.angle);
+      if (w.jointRec) w.jointRec.current = w.angle;
     });
   };
 
@@ -2101,6 +2198,8 @@
       var g = this._geometryCache[k];
       if (g && g.dispose) g.dispose();
     }, this);
+    var idx = Robot3D._viewers.indexOf(this);
+    if (idx >= 0) Robot3D._viewers.splice(idx, 1);
     this._ready = false;
     this._initPromise = null;
   };
@@ -2112,7 +2211,111 @@
   Robot3D.LEROBOT_TO_URDF = LEROBOT_TO_URDF;
   Robot3D.URDF_TO_LEROBOT = URDF_TO_LEROBOT;
   Robot3D.DEFAULT_CALIBRATION = DEFAULT_CALIBRATION;
-  Robot3D.version = '2.1.0';
+  Robot3D.version = '2.2.0';
+
+  /* ---- 目视对齐表：全局单例，跨 viewer / 跨刷新 ---- */
+  Robot3D._viewers = [];
+  Robot3D.TRIM_KEY = 'xlerobot.robot3d.trim.v2';
+  Robot3D._trimTable = null;
+
+  /* 出厂默认对齐（厂家实测得到的“方向修正”，不是用户调出来的猜测）：
+   * 真机停在 home 位时，两只手臂是折叠的、手腕向后翻、爪子朝空中；
+   * 但 URDF 的 wrist_flex 正方向朝下，实时画面会把爪子折进托盘。
+   * 因此左右腕部俯仰默认反向；其余关节方向与 URDF 一致，不偏移。
+   * 用户自己的调整（localStorage）会覆盖这里的默认值。 */
+  Robot3D.DEFAULT_TRIM = {
+    // ---- 以下按真机照片（IMG_2585 / IMG_2586）标定 ----
+    // 肩部抬升：真机 home 位两条上臂是朝上的，URDF 零位是水平外张，
+    // 实测偏移 180° 后上臂方向 (0, ±0.29, 0.96)，与照片一致。
+    left_arm_shoulder_lift: { deg: -180, invert: false },
+    right_arm_shoulder_lift: { deg: -180, invert: false },
+    // 腕部俯仰：真机是手腕向后翻、爪子朝空中；URDF 正方向朝下，反向。
+    left_arm_wrist_flex: { deg: 0, invert: true },
+    right_arm_wrist_flex: { deg: 0, invert: true },
+    // 头部偏航：URDF 零位就是朝车头前方（-x），不要再加 180°。
+    head_motor_1: { deg: 0, invert: false },
+    // 头部俯仰：真机镜头朝前略向下约 20°；反向 + 30° 偏移后方向 (-0.93, 0.10, -0.35)。
+    head_motor_2: { deg: 30, invert: true }
+  };
+
+  function trimStorage() {
+    try { return global.localStorage || null; } catch (_) { return null; }
+  }
+
+  /** 读取持久化的对齐表（不会自动应用）。 */
+  Robot3D.loadTrim = function () {
+    if (Robot3D._trimTable) return Robot3D._trimTable;
+    var table = {};
+    var store = trimStorage();
+    if (store) {
+      try {
+        var raw = store.getItem(Robot3D.TRIM_KEY);
+        if (raw) {
+          var parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            Object.keys(parsed).forEach(function (k) {
+              var t = parsed[k] || {};
+              if (isNum(t.deg) || typeof t.invert === 'boolean') {
+                table[k] = { deg: isNum(t.deg) ? Number(t.deg) : 0, invert: !!t.invert };
+              }
+            });
+          }
+        }
+      } catch (_) { /* 坏数据就当没有 */ }
+    }
+    // 默认值打底，用户覆盖叠加在上面
+    var merged = {};
+    Object.keys(Robot3D.DEFAULT_TRIM).forEach(function (k) {
+      merged[k] = { deg: Robot3D.DEFAULT_TRIM[k].deg, invert: !!Robot3D.DEFAULT_TRIM[k].invert };
+    });
+    Object.keys(table).forEach(function (k) { merged[k] = table[k]; });
+    Robot3D._trimTable = merged;
+    return merged;
+  };
+
+  /** 当前全局对齐表（副本）。 */
+  Robot3D.getGlobalTrim = function () {
+    var src = Robot3D.loadTrim();
+    var copy = {};
+    Object.keys(src).forEach(function (k) { copy[k] = { deg: src[k].deg, invert: !!src[k].invert }; });
+    return copy;
+  };
+
+  /** 设置全局对齐表：持久化（只存与默认值的差异）+ 立即应用到所有 viewer。 */
+  Robot3D.setGlobalTrim = function (table) {
+    Robot3D._trimTable = table || {};
+    // 只把与默认值不同的项写进 localStorage，这样以后改默认值仍然生效
+    var overrides = {};
+    Object.keys(Robot3D._trimTable).forEach(function (k) {
+      var t = Robot3D._trimTable[k] || {};
+      var d = Robot3D.DEFAULT_TRIM[k];
+      var deg = isNum(t.deg) ? t.deg : 0;
+      var inv = !!t.invert;
+      if (d && d.deg === deg && !!d.invert === inv) return;
+      if (!deg && !inv && !d) return;
+      overrides[k] = { deg: deg, invert: inv };
+    });
+    var store = trimStorage();
+    if (store) {
+      try {
+        if (Object.keys(overrides).length) store.setItem(Robot3D.TRIM_KEY, JSON.stringify(overrides));
+        else store.removeItem(Robot3D.TRIM_KEY);
+      } catch (_) { /* 隐私模式/配额满：内存生效即可 */ }
+    }
+    Robot3D._viewers.forEach(function (v) {
+      try { v._applyTrimTable(Robot3D._trimTable); } catch (_) { /* ignore */ }
+    });
+    return Robot3D.getGlobalTrim();
+  };
+
+  /** 恢复出厂默认对齐（清掉用户覆盖）。 */
+  Robot3D.resetTrim = function () {
+    var d = {};
+    Object.keys(Robot3D.DEFAULT_TRIM).forEach(function (k) {
+      d[k] = { deg: Robot3D.DEFAULT_TRIM[k].deg, invert: !!Robot3D.DEFAULT_TRIM[k].invert };
+    });
+    return Robot3D.setGlobalTrim(d);
+  };
 
   global.Robot3D = Robot3D;
 

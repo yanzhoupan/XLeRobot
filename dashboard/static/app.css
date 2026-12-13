@@ -24,7 +24,7 @@
   --danger-soft: #fdeceb;
   --radius: 10px;
   --radius-sm: 7px;
-  --cams-h: 300px;   /* 摄像头区域固定高度 */
+  --cams-h: 340px;   /* 摄像头区域固定高度（原来 300，去掉标题行后给画面）*/
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
                "Segoe UI", "Helvetica Neue", sans-serif;
@@ -435,14 +435,23 @@ html.tab-calibration #viewCalibration { display: grid; }
 }
 .seg-btn:hover { color: var(--text); }
 .seg-btn.active { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(18,24,31,.08); }
-.base-panel[data-mode="base"] #cmdPane,
-.base-panel[data-mode="base"] #connectPane,
-.base-panel[data-mode="cmd"] #basePane,
-.base-panel[data-mode="cmd"] #connectPane,
-.base-panel[data-mode="connect"] #basePane,
-.base-panel[data-mode="connect"] #cmdPane { display: none; }
-.base-panel[data-mode="cmd"] #baseTools,
-.base-panel[data-mode="connect"] #baseTools { display: none; }
+.base-panel[data-mode="base"] #armPane,
+.base-panel[data-mode="arm"] #basePane { display: none; }
+.base-panel[data-mode="arm"] #baseTools { display: none; }
+.arm-pane { display: flex; flex-direction: column; min-height: 0; padding: 0; }
+#armCmdHost { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; }
+
+/* 串口 / Robot ID 的逃生口：默认折叠，只有自动识别失败时才需要展开 */
+.adv-connect { margin-top: 10px; }
+.adv-connect > summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--text-3);
+  padding: 4px 0;
+  user-select: none;
+}
+.adv-connect > summary:hover { color: var(--text-2); }
+.adv-connect .connect-grid { margin-top: 8px; }
 .connect-pane { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px 13px; }
 .connect-pane .connect-grid { grid-template-columns: 1fr; }
 .connect-pane .hint { margin-top: 10px; }

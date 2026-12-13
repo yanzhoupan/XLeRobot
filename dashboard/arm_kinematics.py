@@ -68,6 +68,18 @@ L3 = 0.06010              # wrist pitch axis -> Fixed_Jaw origin
 # Shoulder pan axis in the contract base frame (see module docstring).
 SHOULDER_BASE = (0.09, 0.1952, 0.4780)
 
+# 右臂肩部基准点是左臂关于 xz 平面的镜像。
+SHOULDER_BASE_Y_RIGHT = -SHOULDER_BASE[1]
+
+# 两条臂的 pan 转向是否相反。2026-12-12 实测：两条臂的 pan 百分比增大时，
+# 俯视都是顺时针（手朝 -y 即机器人右侧走），方向一致 —— 所以不需要按侧别镜像。
+ARM_MIRROR_PAN = False
+
+# pan 的舵机方向相对本模型的名义方向是反的：模型里角度增大 -> 手朝 +y（左），
+# 真机里百分比增大 -> 手朝 -y（右）。俯视实测（两条臂都顺时针）后修正。
+# 这个符号同时作用于正解和逆解，所以"向左/向右"这类指令才能走对方向。
+PAN_SIGN = -1.0
+
 ARM_JOINTS = (
     "shoulder_pan",
     "shoulder_lift",
@@ -185,12 +197,17 @@ class Pose:
         return {"x": round(self.x, 5), "y": round(self.y, 5), "z": round(self.z, 5)}
 
 
-def forward_kinematics(pcts: Mapping[str, float], gripper_max_mm: float = 70.0) -> Pose:
+def forward_kinematics(pcts: Mapping[str, float], gripper_max_mm: float = 70.0,
+                       side: str = "left") -> Pose:
     """End-effector pose for six joint percentages (roll/gripper included).
 
     ``pcts`` may use short joint names or the backend's ``left_arm_*`` names.
+    右臂只改肩部基准点的 y，以及（必要时）pan 的转向；其余几何完全相同，
+    因为两条臂的连杆长度、关节顺序一致。
     """
-    pan = pct_to_angle("shoulder_pan", joint_pct(pcts, "shoulder_pan"))
+    sby = SHOULDER_BASE_Y_RIGHT if side == "right" else SHOULDER_BASE[1]
+    pan_sign = PAN_SIGN * (-1.0 if (side == "right" and ARM_MIRROR_PAN) else 1.0)
+    pan = pan_sign * pct_to_angle("shoulder_pan", joint_pct(pcts, "shoulder_pan"))
     lift = pct_to_angle("shoulder_lift", joint_pct(pcts, "shoulder_lift"))
     elbow = pct_to_angle("elbow_flex", joint_pct(pcts, "elbow_flex"))
     wrist = pct_to_angle("wrist_flex", joint_pct(pcts, "wrist_flex"))
@@ -204,7 +221,7 @@ def forward_kinematics(pcts: Mapping[str, float], gripper_max_mm: float = 70.0) 
                             + L2 * math.sin(lift + elbow)
                             + L3 * math.sin(lift + elbow + wrist))
     x = SHOULDER_BASE[0] + radial * math.cos(pan)
-    y = SHOULDER_BASE[1] + radial * math.sin(pan)
+    y = sby + radial * math.sin(pan)
 
     return Pose(
         x=x,
@@ -252,7 +269,8 @@ def _tool_angle(pcts: Mapping[str, float]) -> float:
             + pct_to_angle("wrist_flex", joint_pct(pcts, "wrist_flex")))
 
 
-def inverse_kinematics(pcts: Mapping[str, float], delta: tuple[float, float, float]) -> IKResult:
+def inverse_kinematics(pcts: Mapping[str, float], delta: tuple[float, float, float],
+                        side: str = "left") -> IKResult:
     """Solve a small base-frame translation for the four positioning joints.
 
     ``delta`` is relative to the current end-effector position (metres).  The
@@ -262,7 +280,7 @@ def inverse_kinematics(pcts: Mapping[str, float], delta: tuple[float, float, flo
     ``applied`` is always the *actual* delta of the returned joint targets, not
     the requested one.
     """
-    current = forward_kinematics(pcts)
+    current = forward_kinematics(pcts, side=side)
     px = joint_pct(pcts, "shoulder_pan")
     target = (current.x + float(delta[0]),
               current.y + float(delta[1]),
@@ -277,13 +295,14 @@ def inverse_kinematics(pcts: Mapping[str, float], delta: tuple[float, float, flo
     q_wrist_hi = math.radians(JOINT_LIMITS_DEG["wrist_flex"][1])
 
     # -- pan: point the arm at the target, or to the nearest pan limit -------
+    sby = SHOULDER_BASE_Y_RIGHT if side == "right" else SHOULDER_BASE[1]
     dx = target[0] - SHOULDER_BASE[0]
-    dy = target[1] - SHOULDER_BASE[1]
+    dy = target[1] - sby
     horizontal = math.hypot(dx, dy)
     if horizontal > EPS:
         pan_raw = math.atan2(dy, dx)
     else:
-        pan_raw = pct_to_angle("shoulder_pan", px)
+        pan_raw = PAN_SIGN * pct_to_angle("shoulder_pan", px)
     pan = clamp(pan_raw, q_pan_lo, q_pan_hi)
     if abs(pan - pan_raw) > 1e-6:
         clamped.append("pan")
@@ -348,13 +367,13 @@ def inverse_kinematics(pcts: Mapping[str, float], delta: tuple[float, float, flo
     target_pct = {
         name: joint_pct(pcts, name) for name in ARM_JOINTS
     }
-    target_pct["shoulder_pan"] = angle_to_pct("shoulder_pan", pan)
+    target_pct["shoulder_pan"] = angle_to_pct("shoulder_pan", PAN_SIGN * pan)
     target_pct["shoulder_lift"] = angle_to_pct("shoulder_lift", lift)
     target_pct["elbow_flex"] = angle_to_pct("elbow_flex", elbow)
     target_pct["wrist_flex"] = angle_to_pct("wrist_flex", wrist)
     # wrist_roll and gripper are not part of a translation command.
 
-    actual = forward_kinematics(target_pct)
+    actual = forward_kinematics(target_pct, side=side)
     applied = (actual.x - current.x, actual.y - current.y, actual.z - current.z)
     error = math.hypot(applied[0] - float(delta[0]),
                        applied[1] - float(delta[1]),

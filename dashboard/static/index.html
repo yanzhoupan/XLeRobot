@@ -44,7 +44,7 @@
   }
 })();
 </script>
-<link rel="stylesheet" href="/static/app.css?v=20261204m"
+<link rel="stylesheet" href="/static/app.css?v=20261213b"
       onerror="this.onerror=null;this.href='app.css';">
 <!-- calibration tab assets. /static/* is served by dashboard/server.py; the inline
      onerror fallbacks keep direct file:// opening (screenshots) and a plain
@@ -52,15 +52,76 @@
      ?v= is a cache-buster: StaticFiles sends Last-Modified but no Cache-Control, so
      Chrome can keep a heuristic-fresh copy for hours after an edit. Bump the number
      whenever calibration.css / calibration.js changes. -->
-<link rel="stylesheet" href="/static/calibration.css?v=20261204h" onload="this.dataset.loaded='1'"
+<link rel="stylesheet" href="/static/calibration.css?v=20261212m" onload="this.dataset.loaded='1'"
       onerror="this.onerror=null;this.href='calibration.css';this.onload=function(){this.dataset.loaded='1'}">
 <script src="/static/vendor/three.min.js"
         onerror="var s=document.createElement('script');s.src='vendor/three.min.js';s.async=false;document.head.appendChild(s);"></script>
-<script defer src="/static/robot3d.js?v=20261204h"
+<script defer src="/static/robot3d.js?v=20261212m"
         onerror="var s=document.createElement('script');s.src='robot3d.js';s.async=false;document.head.appendChild(s);"></script>
-<script defer src="/static/calibration.js?v=20261206a"
+<link rel="stylesheet" href="/static/mobile.css?v=20261212u">
+<script defer src="/static/livepose.js?v=20261212a"
+        onerror="var s=document.createElement('script');s.src='livepose.js';document.head.appendChild(s);"></script>
+<script defer src="/static/calibration.js?v=20261212m"
         onerror="var s=document.createElement('script');s.src='calibration.js';document.head.appendChild(s);"></script>
-<script defer src="/static/arm_console.js?v=20261204m"></script>
+<script defer src="/static/arm_console.js?v=20261213a"></script>
+<script defer src="/static/camresilient.js?v=20261212u"></script>
+<style>
+/* ---- 监控页：只读 3D 姿态面板（放这里以覆盖 app.css 的 mon-left 布局） ---- */
+.pose-panel { min-height: 0; overflow: hidden; }
+.pose-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 30%, #1b2a36, #0a1015 74%);
+}
+.mon-3d { position: absolute; inset: 0; }
+.mon-3d canvas { display: block; width: 100%; height: 100%; }
+.mon-3d-placeholder {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 14px;
+  color: #8fa0af;
+  text-align: center;
+}
+.mon-3d-placeholder[hidden] { display: none; }
+.mon-3d-placeholder b { color: #d3dde5; font-size: 12.5px; font-weight: 600; }
+.mon-3d-placeholder small { max-width: 260px; font-size: 11px; line-height: 1.55; }
+.mon-3d-hint {
+  position: absolute;
+  left: 9px;
+  bottom: 7px;
+  z-index: 3;
+  font-size: 10px;
+  color: #8fa0af;
+  pointer-events: none;
+}
+.mon-3d-hint[hidden] { display: none; }
+/* 宽屏：摄像头整行，下面「关节 | 3D」两列；窄屏保持原来的单列堆叠 */
+@media (min-width: 1101px) {
+  .mon-left {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(280px, 34%);
+    grid-template-rows: var(--cams-h) minmax(0, 1fr);
+    gap: 10px;
+  }
+  .mon-left > .cams { grid-row: 1; grid-column: 1 / -1; }
+  .mon-left > .joints-panel { grid-row: 2; grid-column: 1; }
+  .mon-left > .pose-panel { grid-row: 2; grid-column: 2; }
+  /* 日志抽屉展开时关节面板被隐藏，3D 顺势占满第二行 */
+  html.mon-log-open .mon-left > .pose-panel { grid-column: 1 / -1; }
+}
+@media (max-width: 1100px) {
+  .pose-panel { flex: 0 0 auto; height: 340px; }
+}
+</style>
 </head>
 <body>
 
@@ -82,8 +143,9 @@
     <span class="chip" id="calChipMode">--</span>
   </div>
   <div class="actions mon-only">
-    <button class="btn" id="btnClearEstop">解除急停</button>
     <button class="btn warn" id="btnTorque">松力矩</button>
+    <button class="btn" id="btnLink">连接</button>
+    <button class="btn" id="btnPoweroff">关机</button>
     <button class="btn danger" id="btnEstop">急停 E-STOP</button>
   </div>
   <div class="actions cal-only">
@@ -97,18 +159,6 @@
 <main id="viewMonitor">
   <div class="mon-left">
     <section class="panel cams">
-      <div class="panel-head">
-        <h2>摄像头</h2>
-        <div class="panel-tools">
-          <div class="cam-idx">
-            <label>HEAD<select id="camIdx-head"></select></label>
-            <label>LEFT<select id="camIdx-left"></select></label>
-            <label>RIGHT<select id="camIdx-right"></select></label>
-            <button class="btn small" id="btnApplyCams">应用</button>
-          </div>
-          <button class="btn small" id="btnScanCams">扫描相机</button>
-        </div>
-      </div>
       <div class="panel-body cam-body">
         <div class="cam-grid">
           <figure class="cam">
@@ -132,6 +182,7 @@
         <h2>关节</h2>
         <div class="panel-tools">
           <button class="btn small" id="btnHome">回到初始姿态</button>
+          <button class="btn small" id="btnWorkPose">工作姿态</button>
           <button class="btn small" id="btnRecordHome">记录为初始姿态</button>
           <button class="btn small" id="btnSavePose">保存姿态</button>
           <button class="btn small" id="btnGoPose">回到姿态</button>
@@ -145,6 +196,24 @@
         <div class="groups" id="jointGroups"></div>
       </div>
     </section>
+
+    <section class="panel pose-panel" id="monPosePanel">
+      <div class="panel-head">
+        <h2>3D 姿态（实时）</h2>
+        <div class="panel-tools">
+          <span class="chip" id="mon3dChip">3D 未就绪</span>
+          <button class="btn small" id="mon3dFraming">上半身</button><button class="btn small" id="mon3dReset">复位视角</button>
+        </div>
+      </div>
+      <div class="panel-body pose-body">
+        <div id="mon3d" class="mon-3d"></div>
+        <div class="mon-3d-placeholder" id="mon3dPlaceholder">
+          <b>3D 未就绪</b>
+          <small id="mon3dPlaceholderMsg">正在加载模型…</small>
+        </div>
+        <div class="mon-3d-hint" id="mon3dHint" hidden>拖动旋转 · 滚轮缩放 · 只读</div>
+      </div>
+    </section>
   </div>
 
   <div class="mon-right">
@@ -152,11 +221,10 @@
       <div class="panel-head">
         <div class="seg" id="controlTabs" role="tablist" aria-label="控制对象">
           <button class="seg-btn active" type="button" data-mode="base" role="tab" aria-selected="true">底盘</button>
-          <button class="seg-btn" type="button" data-mode="cmd" role="tab" aria-selected="false">指令</button>
-          <button class="seg-btn" type="button" data-mode="connect" role="tab" aria-selected="false">连接</button>
+          <button class="seg-btn" type="button" data-mode="arm" role="tab" aria-selected="false">手臂</button>
         </div>
         <div class="panel-tools" id="baseTools">
-          <span class="micro" id="baseSpeedVal">1.0x · 0.15 m/s</span>
+          <span class="micro" id="baseSpeedVal">0.6x · 0.06 m/s</span>
           <button class="btn small" id="btnBaseStop">停止</button>
         </div>
       </div>
@@ -168,8 +236,8 @@
         </div>
         <div class="speed">
           <span>速度</span>
-          <input id="baseSpeed" type="range" min="0.4" max="1.6" step="0.1" value="1">
-          <span class="micro" id="baseSpeedReadout">0.15 m/s · 30 °/s</span>
+          <input id="baseSpeed" type="range" min="0.2" max="1.6" step="0.1" value="0.6">
+          <span class="micro" id="baseSpeedReadout">0.06 m/s · 12 °/s</span>
         </div>
         <div class="telemetry">
           <div><small>指令线速度</small><b><span id="baseX">0.00</span> / <span id="baseY">0.00</span><em>m/s</em></b></div>
@@ -178,22 +246,20 @@
           <div><small>回馈角速度</small><b><span id="fbT">0</span><em>°/s</em></b></div>
         </div>
         <p class="hint">键盘 WASD 平移 · QE 旋转 · 速度用上面的滑块调（Shift 只影响关节点动的步长，不影响底盘速度）</p>
+        <!-- 串口默认自动识别（/dev/xlerobot_a、_b）。这里只是识别失败时的逃生口。 -->
+        <details class="adv-connect">
+          <summary>串口 / Robot ID</summary>
+          <div class="connect-grid">
+            <label class="field"><span>Port A · 左臂 + 头</span><input id="port1" list="portList" placeholder="留空 = 自动识别"></label>
+            <label class="field"><span>Port B · 右臂 + 轮</span><input id="port2" list="portList" placeholder="留空 = 自动识别"></label>
+            <label class="field wide"><span>Robot ID（标定文件名）</span><input id="robotId" value="my_xlerobot"></label>
+          </div>
+          <p class="hint" id="connectHint">留空即自动识别；只有自动识别失败时才需要手填</p>
+          <datalist id="portList"></datalist>
+        </details>
       </div>
-      <div class="panel-body cmd-pane" id="cmdPane">
-        <div class="dock-cmd" id="monCmdHost"></div>
-      </div>
-      <div class="panel-body connect-pane" id="connectPane">
-        <div class="connect-grid">
-          <label class="field"><span>Port A · 左臂 + 头</span><input id="port1" list="portList" placeholder="/dev/cu.usbmodem…"></label>
-          <label class="field"><span>Port B · 右臂 + 轮</span><input id="port2" list="portList" placeholder="/dev/cu.usbmodem…"></label>
-          <label class="field wide"><span>Robot ID（标定文件名）</span><input id="robotId" value="my_xlerobot"></label>
-        </div>
-        <p class="hint" id="connectHint">先接两块板，选好串口</p>
-        <div class="btn-row">
-          <button class="btn primary" id="btnConnect">连接</button>
-          <button class="btn" id="btnDisconnect">断开</button>
-        </div>
-        <datalist id="portList"></datalist>
+      <div class="panel-body arm-pane" id="armPane">
+        <div id="armCmdHost"></div>
       </div>
     </section>
   </div>
@@ -292,14 +358,16 @@
   mirror("log", "monLogLast");
   mirror("calLog", "calLogLast");
 
-  /* 控制面板：底盘 / 指令 / 连接 三个模式（都嵌在版面里，没有浮层） */
+  /* 右侧面板只剩一个（指令）。保留 window.__controlMode 是因为 arm_console.js
+     在切到标定页时会调它把浮层收起来；除此之外没有 tab 可切了。 */
   const controlPanel = document.getElementById("controlPanel");
   const controlTabs = controlPanel ? [...controlPanel.querySelectorAll(".seg-btn")] : [];
   const setControlMode = (mode) => {
     if (!controlPanel) return;
-    controlPanel.dataset.mode = (mode === "cmd" || mode === "connect") ? mode : "base";
+    const m = mode === "arm" ? "arm" : "base";
+    controlPanel.dataset.mode = m;
     controlTabs.forEach((btn) => {
-      const on = btn.dataset.mode === controlPanel.dataset.mode;
+      const on = btn.dataset.mode === m;
       btn.classList.toggle("active", on);
       btn.setAttribute("aria-selected", on ? "true" : "false");
     });
@@ -309,7 +377,17 @@
   });
   window.__controlMode = setControlMode;
   const cta = document.getElementById("btnJointsConnect");
-  if (cta) cta.addEventListener("click", () => setControlMode("connect"));
+  if (cta) {
+    // 原来跳到「连接」tab；该 tab 已移除，改为展开底盘面板里的串口高级块
+    cta.addEventListener("click", () => {
+      setControlMode("base");
+      const adv = document.querySelector(".adv-connect");
+      if (adv) {
+        adv.open = true;
+        adv.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+    });
+  }
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") setControlMode("base");
@@ -324,7 +402,7 @@
   "use strict";
   const $ = (id) => document.getElementById(id);
   const state = { ws: null, last: null, dragging: {}, sliders: {}, jointsKey: "", pose: null, handlers: [] };
-  const BASE_SPEED = 0.15, ROT_SPEED = 30.0;
+  const BASE_SPEED = 0.10, ROT_SPEED = 20.0;   // 与 backend.py 保持一致
 
   function toast(msg, isError) {
     const el = $("toast");
@@ -391,7 +469,8 @@
           if (msg.defaults.robot_id) $("robotId").value = msg.defaults.robot_id;
           const map = msg.defaults.camera_map || {};
           for (const name of ["head", "left", "right"]) {
-            if (map[name] !== undefined) $("camIdx-" + name).value = map[name];
+            const box = $("camIdx-" + name);
+            if (map[name] !== undefined && box) box.value = map[name];
           }
         }
         setPorts(msg.ports || []);
@@ -433,6 +512,10 @@
     $("chipTorque").className = "chip " + (st.torque ? "ok" : "warn");
     $("btnTorque").textContent = st.torque ? "松力矩" : "上力矩";
     $("btnTorque").className = "btn" + (st.torque ? " warn" : "");
+    $("btnLink").textContent = st.connected ? "断开" : "连接";
+    $("btnLink").className = "btn" + (st.connected ? "" : " primary");
+    $("btnEstop").textContent = st.estop ? "解除急停" : "急停 E-STOP";
+    $("btnEstop").className = "btn" + (st.estop ? " warn" : " danger");
 
     if (st.groups && st.joints) buildJoints(st);
     for (const joint of st.joints || []) updateJoint(joint);
@@ -628,10 +711,10 @@
     $("baseSpeedReadout").textContent = lin + " m/s · " + rot + " °/s";
   }
   // 记住上次的倍率：否则刷新页面会悄悄回到 1.0x，又变成"不知道当前多快"
-  const savedSpeed = localStorage.getItem("xlerobot_base_speed");
+  const savedSpeed = localStorage.getItem("xlerobot_base_speed_v2");
   if (savedSpeed !== null) $("baseSpeed").value = savedSpeed;
   $("baseSpeed").addEventListener("input", () => {
-    try { localStorage.setItem("xlerobot_base_speed", $("baseSpeed").value); } catch (_) {}
+    try { localStorage.setItem("xlerobot_base_speed_v2", $("baseSpeed").value); } catch (_) {}
     refreshSpeedLabels();
   });
   refreshSpeedLabels();
@@ -658,21 +741,37 @@
   });
 
   // ---------------------------------------------------------------- panels
-  $("btnConnect").addEventListener("click", () => {
-    const port1 = $("port1").value.trim();
-    const port2 = $("port2").value.trim();
-    if (!port1 || !port2) {
-      toast("请先填写 Port A 和 Port B 两个串口", true);
-      log("连接需要两个串口：A=左臂+头（8 舵机），B=右臂+轮（9 舵机）", "warn");
+  // 连接/断开合并成一个按钮：状态决定动作，避免两个按钮同时存在却只有一个有意义。
+  $("btnLink").addEventListener("click", () => {
+    const on = !!(state.last && state.last.connected);
+    if (on) {
+      send({ type: "disconnect" });
+      log("断开请求已发送");
       return;
     }
+    const port1 = $("port1") ? $("port1").value.trim() : "";
+    const port2 = $("port2") ? $("port2").value.trim() : "";
     send({ type: "connect", port1, port2,
-           robot_id: $("robotId").value.trim() || "my_xlerobot" });
-    log("连接请求已发送");
+           robot_id: ($("robotId") && $("robotId").value.trim()) || "my_xlerobot" });
+    log(port1 && port2 ? "连接请求已发送"
+                       : "连接请求已发送（串口留空，由服务端自动识别）");
   });
-  $("btnDisconnect").addEventListener("click", () => send({ type: "disconnect" }));
-  $("btnEstop").addEventListener("click", () => { send({ type: "estop" }); log("E-STOP", "error"); });
-  $("btnClearEstop").addEventListener("click", () => send({ type: "clear_estop" }));
+
+  // 正常关机：代替"直接长按 C300 断电"。断电时若正在写 SD 卡，文件系统可能损坏
+  // （本次会话就发生过一次网络配置丢失）。
+  $("btnPoweroff").addEventListener("click", () => {
+    if (!confirm("确认让树莓派正常关机？\n\n" +
+                 "· 建议先点「回到初始姿态」，否则关机时松力矩手臂会下垂\n" +
+                 "· 看到绿灯熄灭后再关闭 C300 电源")) return;
+    send({ type: "poweroff" });
+    log("正在关机…绿灯熄灭后再关 C300", "warn");
+  });
+  // 急停/解除急停合并：同一时刻只会有一个动作有意义，分两个按钮纯属占地方。
+  $("btnEstop").addEventListener("click", () => {
+    const active = !!(state.last && state.last.estop);
+    if (active) { send({ type: "clear_estop" }); log("已解除急停"); }
+    else { send({ type: "estop" }); log("E-STOP", "error"); }
+  });
   // 一个按钮按当前状态切换：有力矩时显示"松力矩"，没力矩时显示"上力矩"。
   // 两个按钮并排时容易点错，而且"上力矩"在已经上着的时候点了没意义。
   $("btnTorque").addEventListener("click", () => {
@@ -683,6 +782,25 @@
       send({ type: "enable" });
     }
   });
+  // 工作姿态：把两条臂展开到工作空间中间，方便用 base 坐标系做位移指令。
+  // 收纳位（折叠）几乎贴在工作空间边界上，横移基本都是"不可达"。
+  // 2026-12-12 扫描得出：这个姿态下前后左右上下 6 个方向各 5cm 全部可达，
+  // 末端落在肩高（z≈0.478）、肩前约 26cm。收纳位（折叠）几乎全在边界上，
+  // 不适合做位移指令，所以单独给一个工作位。
+  const WORK_POSE = {
+    shoulder_pan: 50, shoulder_lift: 35,
+    elbow_flex: 50, wrist_flex: 60, wrist_roll: 50,
+  };
+  $("btnWorkPose").addEventListener("click", () => {
+    if (!confirm("把两条手臂展开到工作姿态？\n\n肩 55% · 肘 15% · 腕 55% · pan 50%\n（夹爪不动）")) return;
+    for (const side of ["left", "right"]) {
+      for (const [joint, pct] of Object.entries(WORK_POSE)) {
+        send({ type: "joint", name: side + "_arm_" + joint, pct });
+      }
+    }
+    log("已下发工作姿态（两条臂）");
+  });
+
   $("btnRecordHome").addEventListener("click", () => {
     if (!state.last) { toast("还没连上，读不到姿态", true); return; }
     if (!confirm("把机器人现在的姿态记为初始姿态？\n\n建议先把手臂摆到位再点（松力矩状态下摆好，摆好后再点）。")) return;
@@ -730,13 +848,18 @@
     }
   }
 
-  $("btnApplyCams").addEventListener("click", () => {
-    const map = {};
-    for (const name of ["head", "left", "right"]) map[name] = $("camIdx-" + name).value || "";
-    send({ type: "cameras", map });
-    log("应用相机映射: " + JSON.stringify(map));
-  });
-  $("btnScanCams").addEventListener("click", () => send({ type: "scan_cameras" }));
+  // 相机已按 /dev/v4l/by-path 固定绑定，不再需要页面上的手动映射；
+  // 这里保留消息类型（后向兼容），但不再有对应控件。
+  const applyCamsBtn = $("btnApplyCams");
+  if (applyCamsBtn) {
+    applyCamsBtn.addEventListener("click", () => {
+      const map = {};
+      for (const name of ["head", "left", "right"]) map[name] = $("camIdx-" + name).value || "";
+      send({ type: "cameras", map });
+    });
+  }
+  const scanCamsBtn = $("btnScanCams");
+  if (scanCamsBtn) scanCamsBtn.addEventListener("click", () => send({ type: "scan_cameras" }));
   $("btnClearLog").addEventListener("click", () => { $("log").innerHTML = ""; });
 
   // periodic port refresh so a newly plugged board shows up
@@ -784,6 +907,141 @@
     onMessage: (fn) => { if (typeof fn === "function") state.handlers.push(fn); },
   };
   connectWS();
+})();
+</script>
+
+<script>
+/* 监控页「3D 姿态（只读）」：Robot3D 与 livepose.js 都是 defer，
+   这里轮询等到模块就绪再初始化；任何失败只更新占位提示，不抛未捕获异常。 */
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const host = $("mon3d");
+  if (!host) return;
+  const placeholder = $("mon3dPlaceholder");
+  const placeholderMsg = $("mon3dPlaceholderMsg");
+  const chip = $("mon3dChip");
+  const hint = $("mon3dHint");
+  let viewer = null;
+
+  function setChip(text, kind) {
+    if (!chip) return;
+    chip.textContent = text;
+    chip.className = "chip" + (kind ? " " + kind : "");
+  }
+
+  function fail(text) {
+    if (placeholder) {
+      placeholder.hidden = false;
+      const b = placeholder.querySelector("b");
+      if (b) b.textContent = "3D 未就绪";
+      if (placeholderMsg) placeholderMsg.textContent = text;
+    }
+    if (hint) hint.hidden = true;
+    setChip("3D 未就绪", "bad");
+    console.warn("[mon3d] " + text);
+  }
+
+  // 数据新鲜度：state 每 100ms 一帧，超过 5s 没更新就当断流
+  function refreshChip() {
+    const dbg = window.__livePoseDebug || {};
+    if (dbg.lastConnected === false) {
+      // 机器人没连：3D 只显示示意姿态（实心），别让人误以为是实时姿态
+      setChip("未连接 · 示意姿态", "warn");
+      return;
+    }
+    const at = dbg.lastJointsAt || 0;
+    if (!at) { setChip("等待机器人数据", "warn"); return; }
+    const age = Date.now() - at;
+    const n = dbg.lastJoints ? Object.keys(dbg.lastJoints).length : 0;
+    if (age > 5000) setChip("数据中断 " + Math.round(age / 1000) + "s", "warn");
+    else setChip("实时 · " + n + " 关节", "ok");
+  }
+
+  function startChipWatch() {
+    refreshChip();
+    setInterval(refreshChip, 1500);
+  }
+
+  async function init() {
+    try {
+      viewer = new window.Robot3D({
+        container: host,
+        baseUrl: "/static/robot3d",
+        framing: "upper",
+        autoFocus: false,
+      });
+      if (typeof viewer.setAutoFocus === "function") {
+        try { viewer.setAutoFocus(false); } catch (_) {}
+      }
+      await viewer.init();
+      window.__mon3dViewer = viewer;  // 调试/headless 验证入口，不参与业务逻辑
+      if (typeof viewer.resize === "function") {
+        try { viewer.resize(); } catch (_) {}
+      }
+      if (typeof viewer.resetView === "function") {
+        try { viewer.resetView(); } catch (_) {}
+      }
+      if (placeholder) placeholder.hidden = true;
+      if (hint) hint.hidden = false;
+      if (window.LivePose && typeof window.LivePose.attach === "function") {
+        window.LivePose.attach(viewer, {
+          enabled: true,
+          status: true,     // 监控页全部关节实心
+          readOnly: true,   // 不选中关节、不显示行程弧
+          label: "monitor",
+        });
+      } else {
+        setChip("实时模块未加载", "warn");
+        console.warn("[mon3d] livepose.js 未加载：3D 只显示默认姿态");
+      }
+      startChipWatch();
+    } catch (err) {
+      fail(String(err && err.message ? err.message : err) + "；其余监控功能不受影响。");
+    }
+  }
+
+  function whenReady() {
+    const started = Date.now();
+    (function wait() {
+      if (window.Robot3D) { init(); return; }
+      if (Date.now() - started > 15000) {
+        fail("3D 模块未加载（robot3d.js），其余监控功能不受影响。");
+        return;
+      }
+      setTimeout(wait, 120);
+    })();
+  }
+
+  const reset = $("mon3dReset");
+  if (reset) {
+    reset.addEventListener("click", () => {
+      try {
+        if (viewer && typeof viewer.resetView === "function") viewer.resetView();
+      } catch (err) {
+        console.warn("[mon3d] 复位视角失败：" + err);
+      }
+    });
+  }
+
+  // 上半身 / 整机：面板只有 350px 宽时，整机取景会让手臂和夹爪变成十几像素，
+  // 默认上半身，需要看底盘/轮子时再切整机。
+  const framingBtn = $("mon3dFraming");
+  if (framingBtn) {
+    framingBtn.addEventListener("click", () => {
+      if (!viewer || typeof viewer.setFraming !== "function") return;
+      let mode = "upper";
+      try { mode = viewer.getFraming() === "upper" ? "full" : "upper"; } catch (_) {}
+      try {
+        viewer.setFraming(mode);
+        if (typeof viewer.resetView === "function") viewer.resetView();
+        framingBtn.textContent = mode === "upper" ? "上半身" : "整机";
+      } catch (err) {
+        console.warn("[mon3d] 切换取景失败：" + err);
+      }
+    });
+  }
+  whenReady();
 })();
 </script>
 </body>

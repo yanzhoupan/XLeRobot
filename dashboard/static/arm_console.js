@@ -249,6 +249,8 @@
     return { ok: true, cmd: { op: "roll", delta_deg: roundNum(sign * deg, 2), text: rawText } };
   }
 
+  /* 指令前缀里的「左臂 / 右臂」：剥掉后交给 parseCore，并记到 cmd.side。
+     这样同一句话可以显式指定驱动哪条臂，而不用先切一个全局开关。 */
   function parseCommand(input) {
     var raw = String(input == null ? "" : input).trim();
     if (!raw) {
@@ -260,6 +262,22 @@
     }
     var simple = compact.replace(/(吧|啊|呀|哦|嘛)+$/, "");
 
+    var side = null;
+    var m = simple.match(/^(左臂|左手|右臂|右手)/);
+    if (m) {
+      side = m[1].charAt(0) === "右" ? "right" : "left";
+      simple = simple.slice(m[1].length).trim();
+      if (!simple) {
+        return { ok: false, error: "请在「左臂/右臂」后面写明动作，比如「右臂向前 5 厘米」" };
+      }
+    }
+
+    var res = parseCore(raw, simple);
+    if (res && res.ok && res.cmd && side) res.cmd.side = side;
+    return res;
+  }
+
+  function parseCore(raw, simple) {
     if (STOP_WORDS.indexOf(simple) >= 0) {
       return { ok: true, cmd: { op: "stop", text: raw } };
     }
@@ -307,6 +325,8 @@
   var seq = 0;
   var hooked = false;
   var drawerOpen = false;
+  var sideNow = "left";     // 当前默认驱动哪条臂
+  var sideChip = null;      // 顶部那颗 左臂/右臂 胶囊
 
   function pendingList() {
     return Array.from(pendingById.values());
@@ -362,7 +382,10 @@
     var style = document.createElement("style");
     style.id = "armConsoleStyles";
     style.textContent = [
-      "#armConsoleDrawer{display:flex;flex-direction:column;height:100%;min-height:0;",
+      // 内联在侧栏里（不再是贴底浮层）：高度自适应，超过就内部滚动
+      "#armConsoleDrawer{display:flex;flex-direction:column;height:auto;",
+      "flex:1 1 auto;max-height:none;min-height:0;",
+      "border-bottom:1px solid var(--line,#e4e7eb);",
       "background:var(--surface,#fff);color:var(--text,#12181f);font-size:12px;overflow:hidden;}",
       "#armConsoleDrawer[hidden]{display:none!important;}",
       "html.tab-calibration #armConsoleDrawer{display:none!important;}",
@@ -375,6 +398,15 @@
       "letter-spacing:.02em;color:var(--text,#12181f);white-space:nowrap;}",
       ".armc-title small{font-size:10.5px;font-weight:500;color:var(--text-3,#8b95a1);letter-spacing:.02em;}",
       ".armc-arm{display:inline-flex;align-items:center;height:21px;padding:0 7px;border-radius:999px;",
+      ".armc-arm-right{background:var(--accent-soft,#e8f3f1);border-color:#9fd3cc;",
+      "color:var(--accent-ink,#0b5f59);font-weight:600;}",
+      "#armConsoleSide{height:24px;padding:0 10px;font-size:11.5px;font-weight:600;}",
+      ".armc-side-tag{display:inline-flex;align-items:center;height:18px;padding:0 6px;",
+      "border-radius:5px;font-size:10.5px;font-weight:600;letter-spacing:.02em;",
+      "background:var(--surface-2,#fafbfc);border:1px solid var(--line,#e4e7eb);",
+      "color:var(--text-2,#58636f);}",
+      ".armc-side-tag.right{background:var(--accent-soft,#e8f3f1);border-color:#9fd3cc;",
+      "color:var(--accent-ink,#0b5f59);}",
       "  border:1px solid var(--line,#e4e7eb);background:var(--surface-2,#fafbfc);",
       "  font-size:10.5px;font-weight:500;color:var(--text-2,#58636f);}",
       ".armc-mode{display:inline-flex;align-items:center;gap:5px;height:21px;padding:0 8px;",
@@ -471,6 +503,24 @@
       ".armc-input{font-size:16px;height:38px;}",
       ".armc-title small{display:none;}",
       "}",
+      /* ---- 侧栏紧凑化：去掉重复入口，把纵向长度压下来 ---- */
+      // 折叠由外层 <details> 的标题负责，「收起」按钮是重复入口
+      "#armConsoleClose{display:none;}",
+      // 「取消」和折叠标题同义，留着只会让人犹豫点哪个
+      "#armConsoleCancel{display:none;}",
+      // 字段上方那行说明由 placeholder 承担，省掉一整行
+      ".armc-field>span{display:none;}",
+      // 常用指令改成横向滚动，不要换行堆三行
+      ".armc-chips{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;",
+      "padding-bottom:2px;-webkit-overflow-scrolling:touch;}",
+      ".armc-chips::-webkit-scrollbar{height:0;}",
+      // 历史限高，避免把整个面板顶长
+      ".armc-side{max-height:132px;overflow:hidden;}",
+      ".armc-history{overflow-y:auto;max-height:104px;}",
+      // 预览框收紧
+      ".armc-preview{padding:6px 9px;}",
+      ".armc-head{padding:7px 11px;}",
+      ".armc-body{padding:8px 11px 10px;gap:7px;}",
     ].join("");
     document.head.appendChild(style);
   }
@@ -486,7 +536,16 @@
     var title = el("div", "armc-title");
     title.appendChild(el("span", "", "指令台"));
     title.appendChild(el("small", "", "手部自然语言 · 解析预览"));
-    title.appendChild(el("span", "armc-arm", "左臂"));
+    sideChip = el("span", "armc-arm", sideLabel());
+    sideChip.id = "armConsoleSide";
+    sideChip.title = "点击切换：左臂 / 右臂";
+    sideChip.style.cursor = "pointer";
+    sideChip.addEventListener("click", function () {
+      sideNow = sideNow === "left" ? "right" : "left";
+      renderSide();
+      handleInput();          // 重新解析，让预览里的 side 跟着变
+    });
+    title.appendChild(sideChip);
     modeEl = el("span", "armc-mode", "仅预览");
     modeEl.id = "armConsoleMode";
     title.appendChild(modeEl);
@@ -585,8 +644,9 @@
     body.appendChild(side);
     section.appendChild(body);
 
-    var host = document.getElementById("monCmdHost");
-    if (!host) return null;
+    // 指令台现在是贴底浮层，直接挂在 body 上，不再依赖右侧面板里的容器
+    var host = document.getElementById("armCmdHost") ||
+               document.getElementById("monCmdHost") || document.body;
     host.appendChild(section);
 
     closeBtn.addEventListener("click", closeDrawer);
@@ -637,9 +697,30 @@
     return { main: "回中位 · arm.reset", sub: "回到中位姿态（v1 使用 all_mid）" };
   }
 
+  function sideLabel() {
+    return sideNow === "left" ? "左臂" : "右臂";
+  }
+
+  /* 把当前侧别同步到胶囊上；显式前缀（"右臂…"）也会把这里改过来，
+     所以用户看到的永远是"这条指令会驱动哪条臂"。 */
+  function renderSide() {
+    if (sideChip) {
+      sideChip.textContent = sideLabel();
+      sideChip.classList.toggle("armc-arm-right", sideNow === "right");
+    }
+  }
+
   function renderPreview(cmd) {
+    if (cmd && cmd.side && cmd.side !== sideNow) {
+      sideNow = cmd.side;
+    }
+    renderSide();
+    cmd.side = sideNow;
     var desc = describeCommand(cmd);
     var top = el("div", "armc-preview-top");
+    var sideTag = el("span", "armc-side-tag" + (sideNow === "right" ? " right" : ""),
+                     sideNow === "left" ? "左臂" : "右臂");
+    top.appendChild(sideTag);
     top.appendChild(el("span", "armc-op", cmd.op));
     top.appendChild(el("span", "armc-preview-main", desc.main));
     var json = el("pre", "armc-json", JSON.stringify(cmd));
@@ -838,17 +919,21 @@
   }
 
   function wireMessage(cmd, id) {
+    // side 缺省时由服务端沿用上一次的选择（默认左臂）
+    var msg;
     if (cmd.op === "move") {
-      return { type: "arm.move", id: id, frame: cmd.frame, delta: cmd.delta };
+      msg = { type: "arm.move", id: id, frame: cmd.frame, delta: cmd.delta };
+    } else if (cmd.op === "gripper") {
+      msg = { type: "arm.gripper", id: id, width_mm: cmd.width_mm };
+    } else if (cmd.op === "roll") {
+      msg = { type: "arm.roll", id: id, delta_deg: cmd.delta_deg };
+    } else if (cmd.op === "stop") {
+      msg = { type: "arm.stop", id: id };
+    } else {
+      msg = { type: "arm.reset", id: id };
     }
-    if (cmd.op === "gripper") {
-      return { type: "arm.gripper", id: id, width_mm: cmd.width_mm };
-    }
-    if (cmd.op === "roll") {
-      return { type: "arm.roll", id: id, delta_deg: cmd.delta_deg };
-    }
-    if (cmd.op === "stop") return { type: "arm.stop", id: id };
-    return { type: "arm.reset", id: id };
+    msg.side = cmd.side || sideNow;
+    return msg;
   }
 
   function formatApplied(applied) {
@@ -1012,7 +1097,8 @@
     if (!drawer) return;
     if (document.documentElement.classList.contains("tab-calibration")) return;
     drawerOpen = true;
-    if (window.__controlMode) window.__controlMode("cmd");
+    if (drawer) drawer.hidden = false;
+    if (window.__controlMode) window.__controlMode("arm");
     handleInput();
     hookSocket();
     updateHint();
@@ -1042,17 +1128,30 @@
     drawer = injectDrawer();
     if (!drawer) return;
 
-    var cmdTab = document.querySelector('#controlTabs .seg-btn[data-mode="cmd"]');
-    if (cmdTab) {
-      cmdTab.addEventListener("click", function () {
-        drawerOpen = true;
-        updateHint();
-        updateRunState();
-        setTimeout(function () {
-          try { input.focus({ preventScroll: true }); } catch (err) { /* ignore */ }
-        }, 0);
-      });
+    // 指令台固定在「手臂」tab 里：是否可见由 controlPanel 的 data-mode 决定
+    var panel = document.getElementById("controlPanel");
+    if (panel) {
+      var syncMode = function () {
+        drawerOpen = panel.dataset.mode === "arm";
+        if (drawerOpen) {
+          updateHint();
+          updateRunState();
+        }
+      };
+      new MutationObserver(syncMode).observe(
+        panel, { attributes: true, attributeFilter: ["data-mode"] });
+      syncMode();
     }
+
+    // 页面刚打开时对齐服务端的侧别（否则刷新后胶囊总是显示"左臂"）
+    fetch("/api/state").then(function (r) { return r.json(); }).then(function (d) {
+      var sd = d && d.arm && d.arm.side;
+      if (sd === "left" || sd === "right") {
+        sideNow = sd;
+        renderSide();
+        handleInput();
+      }
+    }).catch(function () { /* 未连接时忽略 */ });
 
     hookSocket();
     if (!hooked) {

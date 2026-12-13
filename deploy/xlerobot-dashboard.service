@@ -2,6 +2,8 @@
 Description=XLeRobot dashboard (robot host)
 After=network-online.target
 Wants=network-online.target
+StartLimitBurst=5
+StartLimitIntervalSec=300
 
 [Service]
 Type=simple
@@ -22,8 +24,8 @@ ExecStart=/home/andrew/miniforge3/envs/xlerobot/bin/python dashboard/server.py \
 
 Restart=on-failure
 RestartSec=10
-StartLimitBurst=5
-StartLimitIntervalSec=300
+# 正常几秒就能退；万一流没断干净，15 s 后 systemd 直接 SIGKILL，避免 restart 卡 90 s
+TimeoutStopSec=15
 
 [Install]
 WantedBy=multi-user.target

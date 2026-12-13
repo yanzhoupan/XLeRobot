@@ -59,8 +59,9 @@ MAX_SLEW_FRAC = 0.005     # of a joint's calibrated range, per control tick
                           # 想要更慢就调小（0.0025 = 7.5 %/s）。
 CONTROL_HZ = 30.0
 BASE_WATCHDOG_S = 0.45
-BASE_SPEED = 0.15         # m/s, same ballpark as the plugin's slow speed level
-ROT_SPEED = 30.0          # deg/s
+BASE_SPEED = 0.10         # m/s，调试默认值。0.15 在 WiFi 延迟下反应窗口太短，
+                          # 新手操作容易来不及停；撞到东西的代价远高于走得慢。
+ROT_SPEED = 20.0          # deg/s，比平移更容易让人失去方向感，一并降速
 
 # -- arm command safety (ARM_COMMANDS.md section 5) -------------------------
 ARM_PREFIX = "left_arm_"          # the v1 arm command surface targets the left arm
@@ -169,6 +170,8 @@ class Joint:
     raw: int = 0
     target: int = 0
     goal: int = 0
+    load: int = 0      # Present_Load 原始值（幅值在低 10 位，bit10 是方向）
+    temp: int = 0      # Present_Temperature，摄氏度
 
     @property
     def pct(self) -> float:
@@ -193,6 +196,8 @@ class Joint:
             "target_pct": round(self.target_pct, 1),
             "lo": int(self.lo),
             "hi": int(self.hi),
+            "load": int(self.load),
+            "temp": int(self.temp),
         }
 
 
@@ -217,7 +222,7 @@ class BaseBackend:
         # Arm command state.  A motion is an interpolated joint trajectory fed
         # to the existing slew-limited control loop, so the end effector stays
         # below ARM_MAX_SPEED_MPS while the loop still does the final ramp.
-        self.arm_prefix = ARM_PREFIX
+        self.arm_side = "left"          # 指令台当前驱动哪条臂
         self.arm_busy = False
         self.arm_motion: dict[str, Any] | None = None
         self.arm_action: str | None = None
@@ -352,6 +357,22 @@ class BaseBackend:
             self.log("E-stop cleared; joints hold current pose", "info")
 
     # -- arm commands ----------------------------------------------------
+    @property
+    def arm_prefix(self) -> str:
+        """当前手臂的关节名前缀。指令台默认左臂，可切到右臂。"""
+        return f"{self.arm_side}_arm_"
+
+    def set_arm_side(self, side: str) -> dict:
+        """切换指令台驱动的臂；切换时先终止正在执行的臂动作。"""
+        side = str(side or "").strip().lower()
+        if side not in ("left", "right"):
+            return {"ok": False, "message": "side 只能是 left 或 right"}
+        with self.lock:
+            self._cancel_arm_locked(stop=True)
+            self.arm_side = side
+            self.log(f"指令台目标改为{'左' if side == 'left' else '右'}臂", "info")
+            return {"ok": True, "side": side}
+
     def _arm_name(self, short: str) -> str:
         return f"{self.arm_prefix}{short}"
 
@@ -512,6 +533,7 @@ class BaseBackend:
     def _arm_state_locked(self) -> dict[str, Any]:
         if any(self._arm_joint(short) is None for short in ARM_JOINTS):
             return {
+                "side": self.arm_side,
                 "ee": {"x": 0.0, "y": 0.0, "z": 0.0},
                 "gripper_mm": 0.0,
                 "roll_deg": 0.0,
@@ -520,8 +542,9 @@ class BaseBackend:
                 "gripper_max_mm": round(self.gripper_max_mm, 1),
             }
         pcts = self._arm_pcts_locked()
-        pose = forward_kinematics(pcts, self.gripper_max_mm)
+        pose = forward_kinematics(pcts, self.gripper_max_mm, side=self.arm_side)
         return {
+            "side": self.arm_side,
             "ee": {"x": round(pose.x, 4), "y": round(pose.y, 4), "z": round(pose.z, 4)},
             "gripper_mm": round(pose.gripper_mm, 1),
             "roll_deg": round(pose.roll_deg, 1),
@@ -559,7 +582,18 @@ class BaseBackend:
                         "message": f"单次移动不能超过 10 cm（请求 {distance * 100:.1f} cm）"}
 
             current = self._arm_pcts_locked()
-            result = inverse_kinematics(current, delta)
+            result = inverse_kinematics(current, delta, side=self.arm_side)
+
+            # 目标点不可达时，逆解会把关节投影到边界，投影结果可能把末端推向
+            # **相反方向**（实测：请求向左 5cm，实际得到向右 5cm）。这种"求你往左、
+            # 它往右"的静默反向必须拒绝，否则操作者会以为方向搞反了。
+            dot = sum(a * b for a, b in zip(result.applied, delta))
+            if dot < 0:
+                return {"ok": False,
+                        "message": ("该方向在当前姿态下不可达：投影会把末端推向反方向，已拒绝。"
+                                    "请先把手臂移到工作空间中间（例如点「回到初始姿态」后"
+                                    "再用关节面板把肩抬到 50%、肘放到 0%）。")}
+
             end = {short: result.target_pct[short] for short in IK_JOINTS}
             self._start_arm_motion_locked(end, self._arm_duration(result.applied_norm), "move")
             self.arm_last_error = None
@@ -682,7 +716,7 @@ class BaseBackend:
             pose = forward_kinematics(current, self.gripper_max_mm)
             delta = (ARM_HOME_EE[0] - pose.x, ARM_HOME_EE[1] - pose.y,
                      ARM_HOME_EE[2] - pose.z)
-            result = inverse_kinematics(current, delta)
+            result = inverse_kinematics(current, delta, side=self.arm_side)
             if not result.reachable:
                 self.all_mid()
                 self.arm_busy = True
@@ -945,30 +979,51 @@ class RealBackend(BaseBackend):
         if now - self._last_arm_health < 1.0:
             return
         self._last_arm_health = now
-        motors = [self._arm_name(short) for short in ARM_JOINTS]
+        # 两条总线、所有位置模式的关节都读一遍：负载/温度是判断"某个关节是不是
+        # 正顶着机械限位在出力"的唯一直接指标，只监控左臂会漏掉右臂和头部。
+        bus1_names = [n for n in self.joints if n.startswith(("left_arm_", "head_"))]
+        bus2_names = [n for n in self.joints if n.startswith("right_arm_")]
+        loads: dict[str, int] = {}
+        temps: dict[str, int] = {}
         try:
-            loads = self.robot.bus1.sync_read(
-                "Present_Load", motors, normalize=False, num_retry=0)
-            temps = self.robot.bus1.sync_read(
-                "Present_Temperature", motors, normalize=False, num_retry=0)
+            for bus, names in ((self.robot.bus1, bus1_names), (self.robot.bus2, bus2_names)):
+                if not names:
+                    continue
+                loads.update(bus.sync_read("Present_Load", names, normalize=False, num_retry=0))
+                temps.update(bus.sync_read("Present_Temperature", names, normalize=False, num_retry=0))
         except Exception as exc:  # noqa: BLE001 - optional diagnostic registers
             self._arm_health_registers_ok = False
-            self.log(f"arm load/temperature poll unavailable: {exc}", "warn")
+            self.log(f"load/temperature poll unavailable: {exc}", "warn")
             return
         for name, value in loads.items():
+            joint = self.joints.get(name)
+            if joint is not None:
+                joint.load = int(value)
+        for name, value in temps.items():
+            joint = self.joints.get(name)
+            if joint is not None:
+                joint.temp = int(value)
+
+        # 安全阈值仍只作用于左臂：arm_safety_stop 拦的是 arm.* 指令（只驱动左臂），
+        # 把它绑到右臂或头部的负载上没有意义，反而会让左臂莫名拒绝动作。
+        arm_motors = {self._arm_name(short) for short in ARM_JOINTS}
+        arm_loads = {k: v for k, v in loads.items() if k in arm_motors}
+        arm_temps = {k: v for k, v in temps.items() if k in arm_motors}
+        for name, value in arm_loads.items():
             if abs(int(value)) & 0x3FF > ARM_LOAD_STOP:
                 self.arm_safety_stop = f"负载超限: {name} load={int(value)} > {ARM_LOAD_STOP}"
                 break
         if self.arm_safety_stop is None:
-            for name, value in temps.items():
+            for name, value in arm_temps.items():
                 if int(value) > ARM_TEMP_STOP_C:
                     self.arm_safety_stop = (
                         f"温度超限: {name} {int(value)}°C > {ARM_TEMP_STOP_C:.0f}°C")
                     break
         if self.arm_safety_stop is None or self.arm_safety_stop.startswith(("负载超限", "温度超限")):
             # Clear a latched overload once the bus reports a healthy reading.
-            if all((abs(int(v)) & 0x3FF) <= ARM_LOAD_STOP for v in loads.values()) and \
-                    all(int(v) <= ARM_TEMP_STOP_C for v in temps.values()):
+            if arm_loads and arm_temps and \
+                    all((abs(int(v)) & 0x3FF) <= ARM_LOAD_STOP for v in arm_loads.values()) and \
+                    all(int(v) <= ARM_TEMP_STOP_C for v in arm_temps.values()):
                 self.arm_safety_stop = None
 
     def _refresh_locked(self) -> None:
