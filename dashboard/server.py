@@ -181,6 +181,12 @@ class Service:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_state = 0.0
+        # 控制循环节拍统计：抖动是动作不平滑的主因，先量化再修。
+        self._loop_prev = 0.0
+        self._loop_n = 0
+        self._loop_sum = 0.0
+        self._loop_sumsq = 0.0
+        self._loop_worst = 0.0
         self._last_cal_push = 0.0
 
     # -- lifecycle -------------------------------------------------------
@@ -231,10 +237,24 @@ class Service:
         for client in dead:
             self.clients.discard(client)
 
+    def loop_stats(self) -> dict:
+        """控制循环的节拍统计：抖动是动作不平滑的主因。"""
+        n = self._loop_n
+        if not n:
+            return {"n": 0}
+        mean = self._loop_sum / n
+        var = max(0.0, self._loop_sumsq / n - mean * mean)
+        return {"n": n,
+                "mean_ms": round(mean * 1000, 2),
+                "std_ms": round(var ** 0.5 * 1000, 2),
+                "worst_ms": round(self._loop_worst * 1000, 2),
+                "target_ms": round(1000.0 / CONTROL_HZ, 2)}
+
     def broadcast_state(self) -> None:
         payload = self.backend.state()
+        loop = self.loop_stats()
         payload.update({"type": "state", "cameras": self.cameras.status(),
-                            "camera_map": dict(self.cameras.config)})
+                        "camera_map": dict(self.cameras.config), "loop": loop})
         self.emit(payload)
 
     # -- control loop ----------------------------------------------------
@@ -265,7 +285,23 @@ class Service:
                         self.emit(self.cal.motors_payload())
                     except Exception as exc:  # noqa: BLE001 - keep the loop alive
                         self.backend.error = f"cal poll: {type(exc).__name__}: {exc}"
-            elapsed = time.monotonic() - started
+            cycle_end = time.monotonic()
+            if self._loop_prev:
+                dt = cycle_end - self._loop_prev
+                self._loop_n += 1
+                self._loop_sum += dt
+                self._loop_sumsq += dt * dt
+                if dt > self._loop_worst:
+                    self._loop_worst = dt
+            self._loop_prev = cycle_end
+            # 滚动窗口：每 900 个样本（约 30 秒）清零，统计只反映最近的行为
+            if self._loop_n >= 900:
+                self._loop_n = 0
+                self._loop_sum = 0.0
+                self._loop_sumsq = 0.0
+                self._loop_worst = 0.0
+
+            elapsed = cycle_end - started
             self._stop.wait(max(0.0, period - elapsed))
 
     # -- commands --------------------------------------------------------
@@ -510,6 +546,7 @@ def create_app(service: Service) -> FastAPI:
     async def state():
         payload = service.backend.state()
         payload["cameras"] = service.cameras.status()
+        payload["loop"] = service.loop_stats()
         payload["camera_map"] = dict(service.cameras.config)
         return JSONResponse(payload)
 

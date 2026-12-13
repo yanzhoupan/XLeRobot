@@ -212,6 +212,8 @@ class BaseBackend:
         self.groups: list[tuple[str, list[str]]] = []
         self.connected = False
         self.home_pose_pct: dict[str, float] = load_home_pose()
+        self._tick_prev = 0.0
+        self._tick_dt = 1.0 / CONTROL_HZ
         self.torque_warn: list[str] = []
         self.estop = False
         self.torque = False
@@ -753,6 +755,13 @@ class BaseBackend:
             if not self.connected:
                 return
             now = time.monotonic()
+            # 用真实时间积分算限速，而不是"每个 tick 固定百分比"：
+            # 控制循环的间隔会因串口重试、GIL、相机解码而抖动，
+            # 固定步长会让运动随 tick 抖动而一顿一顿；按时间积分则速度恒定。
+            dt = now - self._tick_prev if self._tick_prev else 1.0 / CONTROL_HZ
+            self._tick_prev = now
+            # 夹住异常值：偶发卡顿后不要一步跳很远（安全），也不要把速度算成 0
+            self._tick_dt = min(max(dt, 0.3 / CONTROL_HZ), 3.0 / CONTROL_HZ)
             if now - self.last_base_cmd > BASE_WATCHDOG_S:
                 self.base_cmd = (0.0, 0.0, 0.0)
             self._update_arm_motion_locked(now)
@@ -810,13 +819,20 @@ class BaseBackend:
             for name in names:
                 joint = self.joints[name]
                 span = max(1, joint.hi - joint.lo)
-                step = max(1.0, span * MAX_SLEW_FRAC)
+                # 名义速率 × 本 tick 的真实时长；dt 已夹在 0.3–3 个周期之间
+                rate = MAX_SLEW_FRAC * CONTROL_HZ * self._tick_dt
+                step = max(1.0, span * rate)
+                before = joint.goal
                 delta = joint.target - joint.goal
                 if abs(delta) <= step:
                     joint.goal = joint.target
                 else:
                     joint.goal += int(np.sign(delta) * step)
-                goals[name] = int(joint.goal)
+                # 只写这一 tick 真的变了的关节。原来每 tick 把全部 14 个关节
+                # 重写一遍，空闲时也在 30Hz 灌总线：多出来的往返时间会挤占
+                # 控制周期，表现为动作一顿一顿。
+                if joint.goal != before:
+                    goals[name] = int(joint.goal)
             # 必须 merge，不能直接赋值：left_arm_* 和 head_* 都在 bus1 上，
             # 直接赋值会让后处理的分组覆盖前一个分组的目标，
             # 结果是左臂的目标每 tick 都被头部的目标顶掉、永远写不到总线。
@@ -1629,6 +1645,12 @@ class CameraManager:
                 continue
             with self.lock:
                 self._active_index[name] = index if path_mode else int(index)
+            try:
+                # 三路相机各自开 OpenCV 内部线程会互相抢 CPU，进而拖延
+                # 30Hz 的控制循环（表现为关节抖动）。这里限制为单线程解码。
+                cv2.setNumThreads(1)
+            except Exception:
+                pass
             cap = _open_capture(_capture_target(index))
             if not cap.isOpened():
                 with self.lock:
