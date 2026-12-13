@@ -229,6 +229,7 @@ class BaseBackend:
         self.home_pose_pct: dict[str, float] = load_home_pose()
         self._tick_prev = 0.0
         self._tick_dt = 1.0 / CONTROL_HZ
+        self._step_log: list[float] = []
         # 桌面高度（base 系 z）。None = 未标定，约束关闭。
         # 有了它，"末端不低于桌面"就是一条零成本的碰撞约束，不需要深度相机。
         # 关节速度上限（占行程比例/秒），运行时可调。
@@ -927,7 +928,10 @@ class BaseBackend:
             dt = now - self._tick_prev if self._tick_prev else 1.0 / CONTROL_HZ
             self._tick_prev = now
             # 夹住异常值：偶发卡顿后不要一步跳很远（安全），也不要把速度算成 0
-            self._tick_dt = min(max(dt, 0.3 / CONTROL_HZ), 3.0 / CONTROL_HZ)
+            # 不许"追赶"：卡顿后的下一拍不要加大步长补时间。允许补到 3 个周期时，
+            # 一次 55ms 的长 tick 会让步长变成 1.66 倍，舵机上就是一次顿挫；而负载
+            # 轮询每 0.5s 一次，正好制造规律性的"一抖一抖"。宁可整体慢一点。
+            self._tick_dt = min(max(dt, 0.5 / CONTROL_HZ), 1.05 / CONTROL_HZ)
             if now - self.last_base_cmd > BASE_WATCHDOG_S:
                 self.base_cmd = (0.0, 0.0, 0.0)
             self._update_arm_motion_locked(now)
@@ -947,6 +951,18 @@ class BaseBackend:
         raise NotImplementedError
 
     # -- state -----------------------------------------------------------
+    def step_stats(self) -> dict:
+        """最近约 200 拍的关节步长统计——量化"抖不抖"。"""
+        steps = list(self._step_log)
+        if not steps:
+            return {"n": 0}
+        mean = sum(steps) / len(steps)
+        var = sum((x - mean) ** 2 for x in steps) / len(steps)
+        return {"n": len(steps),
+                "mean_counts": round(mean, 2),
+                "std_counts": round(var ** 0.5, 2),
+                "max_counts": round(max(steps), 2)}
+
     def state(self) -> dict[str, Any]:
         with self.lock:
             joints = [self.joints[name].as_dict() for _, names in self.groups for name in names]
@@ -956,6 +972,8 @@ class BaseBackend:
                 "torque": self.torque,
                 "estop": self.estop,
                 "error": self.error,
+                # 手臂安全闸的状态（负载超限/碰撞停机），界面和脚本都要能看到
+                "arm_safety_stop": getattr(self, "arm_safety_stop", None),
                 "groups": [{"group": group, "joints": [pretty(n) for n in names]}
                            for group, names in self.groups],
                 "joints": joints,
@@ -990,6 +1008,7 @@ class BaseBackend:
                 step = max(1.0, span * rate)
                 # 浮点累加、写入时才取整。用整数累加会把 2.4 截成 2，
                 # 每 tick 丢掉 0.4，运动就变成"走走停停"的微抖。
+                before = joint.goal
                 if joint.goal_f == 0.0:
                     joint.goal_f = float(joint.goal)
                 delta = joint.target - joint.goal_f
@@ -998,6 +1017,11 @@ class BaseBackend:
                 else:
                     joint.goal_f += np.sign(delta) * step
                 joint.goal = int(round(joint.goal_f))
+                moved = abs(joint.goal - before)
+                if moved and name.startswith(("left_arm_", "right_arm_", "head_")):
+                    self._step_log.append(float(moved))
+                    if len(self._step_log) > 200:
+                        del self._step_log[:100]
                 # 和"最后真正写进总线的值"比较，而不是和上一 tick 的内存值比较。
                 # 轨迹路径（arm.move / reset）是直接改 joint.goal 的，那时
                 # target-goal 恒为 0，若用内存值判断会判定"没变化"而永远不写，
@@ -1174,8 +1198,10 @@ class RealBackend(BaseBackend):
         # 只回落到 2Hz：14 个舵机的负载+温度读在 10Hz 时会把总线占满，
         # 写入被拖慢 —— 实测设定 3%/s 却只走出 0.84%/s，运动也因此发涩。
         # 平稳运动优先于碰撞采样率；碰撞的最终防线是写入节拍本身。
-        interval = 0.5 if moving else 1.0
-        if now - self._last_arm_health < interval:
+        # 固定 2Hz。原先"空闲 1Hz / 有动作 2Hz"，但夹爪顶住瓶子时
+        # target 早已等于 goal（指令层面"动完了"），moving 变 False，
+        # 采样退回 1Hz 且下面的检测被整体跳过——恰恰在最需要盯的时刻失明。
+        if now - self._last_arm_health < 0.5:
             return
         self._last_arm_health = now
         # 两条总线、所有位置模式的关节都读一遍：负载/温度是判断"某个关节是不是
@@ -1225,7 +1251,10 @@ class RealBackend(BaseBackend):
         # 会把正常持重当成碰撞（实测误判过一次）。撞上的特征是：一两个采样
         # 周期内负载跳上去，而不是缓慢变化。
         now_loads = {n: abs(int(v)) & 0x3FF for n, v in loads.items()}
-        if moving:
+        # 只要"在动"或者"负载已经很高"都检测。后者是夹住物体/顶住时的情况：
+        # 指令层面已经停了，舵机却还在持续出力。
+        high_load = any(v > ARM_LOAD_STOP for v in now_loads.values())
+        if moving or high_load:
             for name, value in now_loads.items():
                 prev = self._prev_loads.get(name)
                 if prev is None:
@@ -1240,6 +1269,16 @@ class RealBackend(BaseBackend):
                                        f"（+{jump}），已停机")
                 self.log(self.arm_last_error, "error")
                 break
+
+        # 绝对过载硬停：不管走哪条指令路径，负载超过 ARM_LOAD_STOP 就立刻
+        # 把目标钉在当前位置。实测夹瓶子时负载冲到 920（满量程 90%），
+        # 而原来的 400 阈值只拦 arm.* 指令，关节面板根本不看它。
+        if high_load:
+            worst = max(now_loads.items(), key=lambda kv: kv[1])
+            self._set_all_targets_to_raw()
+            self.arm_safety_stop = (f"负载超限停机：{pretty(worst[0])} "
+                                    f"{worst[1]} > {ARM_LOAD_STOP}")
+            self.log(self.arm_safety_stop + "（目标已钉在当前位置）", "error")
 
         # 顶在限位上的提醒：负载高但**平稳**（不是碰撞），常见于姿态贴着
         # 机械挡块。只提醒一次，不拦动作。

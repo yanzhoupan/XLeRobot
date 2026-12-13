@@ -581,6 +581,7 @@ def create_app(service: Service) -> FastAPI:
         payload = service.backend.state()
         payload["cameras"] = service.cameras.status()
         payload["loop"] = service.loop_stats()
+        payload["steps"] = service.backend.step_stats()
         payload["camera_map"] = dict(service.cameras.config)
         return JSONResponse(payload)
 
