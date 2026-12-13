@@ -35,6 +35,7 @@ from typing import Any
 import numpy as np
 
 import collision
+import scene as scene_mod
 from arm_kinematics import (
     ARM_JOINTS,
     IK_JOINTS,
@@ -234,6 +235,7 @@ class BaseBackend:
         # 0.15 = 15%/s（常规），调试/演示可以调到 0.03（3%/s，40% 的行程要 13 秒）。
         self.max_joint_frac_per_s = ARM_MAX_JOINT_FRAC_PER_S
         self.table_height_m: float | None = None
+        self.scene_name: str | None = None
         self.table_clearance_m = 0.02     # 末端与桌面至少留 2cm
         self.torque_warn: list[str] = []
         self.estop = False
@@ -436,6 +438,22 @@ class BaseBackend:
             self.max_joint_frac_per_s = v
             self.log(f"关节限速设为 {v * 100:.1f}%/s", "warn" if v < 0.10 else "info")
             return {"ok": True, "max_joint_frac_per_s": v}
+
+    def list_scenes(self) -> list[dict]:
+        return scene_mod.list_scenes()
+
+    def load_scene(self, name: str) -> dict:
+        """加载场景：桌面高度随之生效，环境几何从此不再硬编码。"""
+        try:
+            info = scene_mod.load_scene(name)
+        except (FileNotFoundError, ValueError) as exc:
+            return {"ok": False, "message": str(exc)}
+        with self.lock:
+            self.scene_name = info["name"]
+            self.table_height_m = info["z_table"]
+            self.log(f"场景「{info['name']}」已加载：桌面 {info['z_table'] * 100:.1f} cm"
+                     + ("（含相机映射）" if info["has_homography"] else "（仅高度）"))
+        return {"ok": True, **info}
 
     def set_table_height(self, height_m) -> dict:
         """记录桌面高度；传 None 关闭该约束。"""
@@ -674,6 +692,7 @@ class BaseBackend:
         return {
             "side": self.arm_side,
             "table_height_m": self.table_height_m,
+            "scene": self.scene_name,
             "table_clearance_m": self.table_clearance_m,
             "ee": {"x": round(pose.x, 4), "y": round(pose.y, 4), "z": round(pose.z, 4)},
             "gripper_mm": round(pose.gripper_mm, 1),

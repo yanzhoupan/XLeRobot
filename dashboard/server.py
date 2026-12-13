@@ -396,6 +396,14 @@ class Service:
             elif kind == "disconnect":
                 await asyncio.to_thread(self.backend.disconnect)
                 self.broadcast_state()
+            elif kind == "scene.load":
+                result = self.backend.load_scene(str(data.get("name") or ""))
+                out.append({"type": "log", "level": "info" if result.get("ok") else "error",
+                            "msg": (f"场景「{result['name']}」：桌面 "
+                                    f"{result['z_table'] * 100:.1f} cm"
+                                    if result.get("ok")
+                                    else str(result.get("message", "加载失败")))})
+                self.broadcast_state()
             elif kind == "set_speed":
                 result = self.backend.set_max_joint_rate(data.get("frac"))
                 out.append({"type": "log", **(
@@ -562,6 +570,11 @@ def create_app(service: Service) -> FastAPI:
     @app.get("/api/ports")
     async def ports():
         return {"ports": list_serial_ports()}
+
+    @app.get("/api/scenes")
+    async def scenes():
+        return {"scenes": service.backend.list_scenes(),
+                "current": service.backend.state()["arm"].get("scene")}
 
     @app.get("/api/state")
     async def state():

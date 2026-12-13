@@ -44,7 +44,7 @@
   }
 })();
 </script>
-<link rel="stylesheet" href="/static/app.css?v=20261213e"
+<link rel="stylesheet" href="/static/app.css?v=20261213f"
       onerror="this.onerror=null;this.href='app.css';">
 <!-- calibration tab assets. /static/* is served by dashboard/server.py; the inline
      onerror fallbacks keep direct file:// opening (screenshots) and a plain
@@ -181,6 +181,9 @@
       <div class="panel-head">
         <h2>关节</h2>
         <div class="panel-tools">
+          <select id="sceneSel" class="btn small" title="环境场景（桌面高度 / 相机映射）" style="padding:0 6px;height:24px">
+            <option value="">场景：未选择</option>
+          </select>
           <select id="armSpeedSel" class="btn small" title="关节速度上限" style="padding:0 6px;height:24px">
             <option value="0.03">慢 3%/s</option>
             <option value="0.08" selected>中 8%/s</option>
@@ -804,6 +807,35 @@
     }
     log("已下发工作姿态（两条臂）");
   });
+
+  // 场景：桌面高度与相机映射按场景保存，换桌子只需切场景而不是改代码
+  async function refreshScenes() {
+    const sel = $("sceneSel");
+    if (!sel) return;
+    try {
+      const res = await fetch("/api/scenes");
+      const data = await res.json();
+      const opts = ['<option value="">场景：未选择</option>'];
+      for (const sc of data.scenes || []) {
+        const z = (sc.z_table === null || sc.z_table === undefined)
+          ? "?" : (sc.z_table * 100).toFixed(0) + "cm";
+        opts.push(`<option value="${sc.name}">${sc.name} · ${z}</option>`);
+      }
+      sel.innerHTML = opts.join("");
+      if (data.current) sel.value = data.current;
+    } catch (_) { /* 服务未就绪时忽略 */ }
+  }
+  const sceneSel = $("sceneSel");
+  if (sceneSel) {
+    sceneSel.addEventListener("change", () => {
+      const name = sceneSel.value;
+      if (!name) return;
+      send({ type: "scene.load", name });
+      log("加载场景：" + name);
+    });
+    refreshScenes();
+    setInterval(refreshScenes, 15000);
+  }
 
   // 关节速度上限：调试时用"慢"，明显更安全
   const armSpeedSel = $("armSpeedSel");
