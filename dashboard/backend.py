@@ -122,6 +122,13 @@ ARM_MAX_JOINT_FRAC_PER_S = 0.15
 # 夹爪的 pct→行程比和臂关节完全不同：同样是 5%/s，臂关节看起来是慢转，
 # 夹爪却是牙口快速合拢。夹爪单独压到 1.5%/s。
 JOINT_RATE_CAPS = {"gripper": 0.015}
+# 力矩上限（0–1000 = 0–100%）。这是**硬件级**保护：
+# 舵机自己限制出力，主机采样多慢都不会漏，也不会因为软件 bug 失效。
+# 实测 STS3215 的 Torque_Limit(48) 可直接读写、无需解锁 EEPROM，
+# 但它是 SRAM，掉电恢复默认，所以每次上力矩都要重写。
+#   夹爪 30%：夹得住，但夹不坏东西/不伤人
+#   手臂 60%：托得住自重，撞到东西顶不进去
+TORQUE_LIMITS = {"gripper": 300, "arm": 600}
 LIMITS_FILE = REPO / "calibration" / "limits.json"
 ARM_WATCHDOG_S = 20.0             # one command may not stay busy longer than this
 ARM_ROLL_MAX_DEG = 90.0           # one roll command
@@ -952,6 +959,56 @@ class BaseBackend:
     def release_torque(self) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
 
+    def _torque_limit_for(self, name: str) -> int | None:
+        if "gripper" in name:
+            return TORQUE_LIMITS["gripper"]
+        if "_arm_" in name:
+            return TORQUE_LIMITS["arm"]
+        return None      # 底盘轮组不限（需要扭矩爬坡）
+
+    def apply_torque_limits(self) -> list[str]:
+        """把力矩上限写进舵机（公开入口，自己加锁）。"""
+        with self.lock:
+            return self._apply_torque_limits_locked()
+
+    def _apply_torque_limits_locked(self) -> list[str]:
+        """已持锁版本——enable_torque 内部调用它，避免重复取锁死锁。"""
+        if True:
+            if self.robot is None:
+                return []
+            bus1, bus2 = self._bus_motors()
+            failed: list[str] = []
+            wrote: dict[str, int] = {}
+            for bus, names in ((self.robot.bus1, bus1), (self.robot.bus2, bus2)):
+                by_limit: dict[int, dict[str, int]] = {}
+                for name in names:
+                    lim = self._torque_limit_for(name)
+                    if lim is None:
+                        continue
+                    by_limit.setdefault(lim, {})[name] = lim
+                for lim, payload in by_limit.items():
+                    got = False
+                    for attempt in range(3):
+                        try:
+                            bus.sync_write("Torque_Limit", payload, normalize=False,
+                                           num_retry=1)
+                            got = True
+                            break
+                        except Exception:
+                            if attempt < 2:
+                                time.sleep(0.03)
+                    if got:
+                        wrote.update({n: lim for n in payload})
+                    else:
+                        failed.extend(payload)
+            if wrote:
+                g = TORQUE_LIMITS["gripper"] / 10
+                a = TORQUE_LIMITS["arm"] / 10
+                self.log(f"力矩上限已写入：夹爪 {g:.0f}%、手臂 {a:.0f}%"
+                         + (f"（失败 {len(failed)} 个）" if failed else ""),
+                         "warn" if failed else "info")
+            return failed
+
     def enable_torque(self) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
 
@@ -1480,6 +1537,8 @@ class RealBackend(BaseBackend):
                 self.log("力矩已全部上电，保持当前姿态")
             self.torque = True
             self.estop = False
+            # SRAM 寄存器，掉电恢复默认，每次使能都要重写
+            self._apply_torque_limits_locked()
 
     def state(self) -> dict[str, Any]:
         state = super().state()
