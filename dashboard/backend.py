@@ -318,6 +318,47 @@ class BaseBackend:
         raise NotImplementedError
 
     # -- commands --------------------------------------------------------
+    def _goal_pcts_for(self, side: str) -> dict[str, float]:
+        """该侧所有关节的**目标**位置（不是当前位置）。"""
+        out = {}
+        for short in ARM_JOINTS:
+            joint = self.joints.get(f"{side}_arm_{short}")
+            out[short] = joint.target_pct if joint is not None else 50.0
+        return out
+
+    def _path_check_locked(self, changes: dict[str, float], steps: int = 12) -> str | None:
+        """沿"当前位置 → 所有关节的目标位置"逐点判定。
+
+        终点用的是**目标**而不是当前位置：两条臂常常同时被下达指令，
+        只按当前位置检查会漏掉"另一条臂马上也要走到某处"的情况 ——
+        实测就是这样放过了会撞的一摆（检查时左臂还在 52，实际终点 62）。
+
+        必须调用 collision.check() 而不是自己比 clearance：后者只应用
+        "整体最小间隙"，会漏掉只作用于双臂的实测间距规则。
+        """
+        left0, right0 = self._pcts_for("left"), self._pcts_for("right")
+        left1, right1 = self._goal_pcts_for("left"), self._goal_pcts_for("right")
+        for name, pct in changes.items():
+            if name.startswith("left_arm_"):
+                left1[name[len("left_arm_"):]] = pct
+            elif name.startswith("right_arm_"):
+                right1[name[len("right_arm_"):]] = pct
+
+        cur = collision.check(link_points(left0, "left"), link_points(right0, "right"))
+        for i in range(1, steps + 1):
+            t = i / steps
+            left = {k: left0[k] + (left1[k] - left0[k]) * t for k in left0}
+            right = {k: right0[k] + (right1[k] - right0[k]) * t for k in right0}
+            res = collision.check(link_points(left, "left"), link_points(right, "right"))
+            if not res["ok"]:
+                # 逃逸规则：如果当前已经在违规，而这一步让它变好，就放行
+                cur_arm = cur.get("arm_gap_m", 0.0)
+                new_arm = res.get("arm_gap_m", 0.0)
+                if (not cur["ok"]) and new_arm > cur_arm + 1e-4:
+                    return None
+                return res["message"]
+        return None
+
     def _path_gap_locked(self, changes: dict[str, float], steps: int = 12) -> tuple[float, float]:
         """返回 (当前间隙, 起点→终点路径上的最小间隙)。
 
@@ -352,15 +393,7 @@ class BaseBackend:
         """
         if not (name.startswith("left_arm_") or name.startswith("right_arm_")):
             return None
-        current_gap, target_gap = self._path_gap_locked({name: pct})
-        if target_gap >= collision.DEFAULT_MARGIN_M:
-            return None
-        if target_gap > current_gap + 1e-4:
-            self.log(f"自碰撞：允许退让动作（间隙 {current_gap * 100:.1f} → "
-                     f"{target_gap * 100:.1f} cm）", "warn")
-            return None
-        return (f"自碰撞：{pretty(name)} 目标姿态间隙 {target_gap * 100:.1f} cm，"
-                f"小于安全间隙 {collision.DEFAULT_MARGIN_M * 100:.0f} cm，已拒绝")
+        return self._path_check_locked({name: pct})
 
     def set_joint_pct(self, name: str, pct: float) -> dict:
         with self.lock:
@@ -831,12 +864,9 @@ class BaseBackend:
             # 用**路径**最小间隙，而不是终点：arm.move 会让 4 个关节同时插值，
             # 中间经过的姿态可能比终点更近。
             changes = {self._arm_name(short): pct for short, pct in end.items()}
-            _, path_gap = self._path_gap_locked(changes)
-            if path_gap < collision.DEFAULT_MARGIN_M:
-                return {"ok": False,
-                        "message": (f"自碰撞：路径最小间隙 {path_gap * 100:.1f} cm，"
-                                    f"小于安全间隙 {collision.DEFAULT_MARGIN_M * 100:.0f} cm，"
-                                    f"已拒绝")}
+            blocked = self._path_check_locked(changes)
+            if blocked is not None:
+                return {"ok": False, "message": blocked}
             self._start_arm_motion_locked(end, self._arm_duration(result.applied_norm), "move")
             self.arm_last_error = None
             return {

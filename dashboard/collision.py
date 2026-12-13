@@ -35,6 +35,14 @@ HEAD_RADIUS = 0.075
 # 默认安全间隙：两段表面的最小距离。3cm 比 1.5cm 保守，容得下模型误差。
 DEFAULT_MARGIN_M = 0.030
 
+# 双臂之间的额外安全间距。
+# 2026-12-12 实测：两臂抬到 lift42/肘55，慢速向内摆，负载在
+# 左 pan 60.7 / 右 pan 39.5 上升（接触）。而模型在同样姿态下算出
+# 模型给出两臂间距 0.159 m —— 平面模型对双臂间距乐观了约 16 cm。
+# 与其硬改几何（会连带影响同臂判断），不如把这条实测直接变成一个
+# 只作用于"左臂↔右臂"的间距要求：0.170 m，比实测接触间距高 1 cm。
+INTER_ARM_MARGIN_M = 0.170
+
 
 def _clamp01(v: float) -> float:
     return 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
@@ -89,6 +97,7 @@ def clearance(left_points: dict, right_points: dict) -> dict:
     segs_r = [("right." + n, p, q, r) for n, p, q, r in _segments(right_points)]
 
     best = (float("inf"), "", "")
+    arm_best = [float("inf")]
 
     def consider(name_a, name_b, dist, ra, rb):
         nonlocal best
@@ -96,10 +105,12 @@ def clearance(left_points: dict, right_points: dict) -> dict:
         if gap < best[0]:
             best = (gap, name_a, name_b)
 
-    # 左臂 vs 右臂
+    # 左臂 vs 右臂（单独记一份：这一对的实测误差最大）
     for na, pa, qa, ra in segs_l:
         for nb, pb, qb, rb in segs_r:
-            consider(na, nb, _seg_seg_distance(pa, qa, pb, qb), ra, rb)
+            d = _seg_seg_distance(pa, qa, pb, qb)
+            arm_best[0] = min(arm_best[0], d - ra - rb)
+            consider(na, nb, d, ra, rb)
 
     # 同一条臂自己撞自己：手 vs 上臂（这两段不相邻，折叠过度时会碰）
     for side_segs in (segs_l, segs_r):
@@ -116,7 +127,8 @@ def clearance(left_points: dict, right_points: dict) -> dict:
             d = _seg_seg_distance(pa, qa, HEAD_CENTER, HEAD_CENTER)
             consider(na, "head", d, ra, HEAD_RADIUS)
 
-    return {"clearance_m": best[0], "a": best[1], "b": best[2]}
+    return {"clearance_m": best[0], "a": best[1], "b": best[2],
+            "arm_gap_m": arm_best[0]}
 
 
 def check(left_points: dict, right_points: dict,
@@ -124,6 +136,15 @@ def check(left_points: dict, right_points: dict,
     """判定是否安全；不安全时给出人和机器都读得懂的说明。"""
     info = clearance(left_points, right_points)
     gap = info["clearance_m"]
+    arm_gap = info.get("arm_gap_m", float("inf"))
+    if arm_gap < INTER_ARM_MARGIN_M:
+        return {
+            "ok": False,
+            "clearance_m": round(gap, 4),
+            "arm_gap_m": round(arm_gap, 4),
+            "message": (f"自碰撞：两臂间距 {arm_gap * 100:.1f} cm，小于实测安全间距 "
+                        f"{INTER_ARM_MARGIN_M * 100:.0f} cm，已拒绝"),
+        }
     if gap < margin:
         a = info["a"].replace("left.", "左臂").replace("right.", "右臂")
         b = info["b"].replace("left.", "左臂").replace("right.", "右臂")
@@ -134,4 +155,5 @@ def check(left_points: dict, right_points: dict,
             "message": (f"自碰撞：{a} 与 {b} 距离 {gap * 100:.1f} cm，"
                         f"小于安全间隙 {margin * 100:.1f} cm，已拒绝"),
         }
-    return {"ok": True, "clearance_m": round(gap, 4), "message": ""}
+    return {"ok": True, "clearance_m": round(gap, 4),
+            "arm_gap_m": round(arm_gap, 4), "message": ""}
