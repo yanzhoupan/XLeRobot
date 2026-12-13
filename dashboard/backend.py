@@ -113,6 +113,9 @@ def save_home_pose(joints: dict[str, float]) -> None:
 
 ARM_MAX_DELTA_M = 0.10            # one command may move at most 10 cm
 ARM_MAX_SPEED_MPS = 0.03          # end-effector speed cap, 3 cm/s
+# 关节空间的硬上限（占行程比例/秒）。与 MAX_SLEW_FRAC*CONTROL_HZ 同口径，
+# 保证不管是 trajectory 还是 slew 路径，关节都不会超过这个速度。
+ARM_MAX_JOINT_FRAC_PER_S = 0.15
 ARM_WATCHDOG_S = 20.0             # one command may not stay busy longer than this
 ARM_ROLL_MAX_DEG = 90.0           # one roll command
 ARM_LOAD_STOP = 400               # same raw threshold as calibration.py
@@ -170,6 +173,7 @@ class Joint:
     raw: int = 0
     target: int = 0
     goal: int = 0
+    sent: int = -1     # 最后一次真正写进总线的 goal（-1 = 从未写过）
     load: int = 0      # Present_Load 原始值（幅值在低 10 位，bit10 是方向）
     temp: int = 0      # Present_Temperature，摄氏度
 
@@ -214,6 +218,10 @@ class BaseBackend:
         self.home_pose_pct: dict[str, float] = load_home_pose()
         self._tick_prev = 0.0
         self._tick_dt = 1.0 / CONTROL_HZ
+        # 桌面高度（base 系 z）。None = 未标定，约束关闭。
+        # 有了它，"末端不低于桌面"就是一条零成本的碰撞约束，不需要深度相机。
+        self.table_height_m: float | None = None
+        self.table_clearance_m = 0.02     # 末端与桌面至少留 2cm
         self.torque_warn: list[str] = []
         self.estop = False
         self.torque = False
@@ -375,6 +383,24 @@ class BaseBackend:
             self.log(f"指令台目标改为{'左' if side == 'left' else '右'}臂", "info")
             return {"ok": True, "side": side}
 
+    def set_table_height(self, height_m) -> dict:
+        """记录桌面高度；传 None 关闭该约束。"""
+        with self.lock:
+            if height_m is None:
+                self.table_height_m = None
+                self.log("桌面高度约束已关闭", "warn")
+                return {"ok": True, "table_height_m": None}
+            try:
+                h = float(height_m)
+            except (TypeError, ValueError):
+                return {"ok": False, "message": "桌面高度必须是数字（米）"}
+            if not math.isfinite(h) or not (-0.3 <= h <= 1.2):
+                return {"ok": False, "message": "桌面高度需在 -0.3 ~ 1.2 m 之间"}
+            self.table_height_m = h
+            self.log(f"桌面高度设为 {h * 100:.1f} cm（末端最低 {h * 100 + self.table_clearance_m * 100:.1f} cm）")
+            return {"ok": True, "table_height_m": h,
+                    "min_ee_z": h + self.table_clearance_m}
+
     def _arm_name(self, short: str) -> str:
         return f"{self.arm_prefix}{short}"
 
@@ -452,6 +478,19 @@ class BaseBackend:
             # for a 10 cm move and would trip the 20 s watchdog.
             joint.target = raw
             joint.goal = raw
+        # 关节空间硬限速：时长原先是按"末端移动了多少米"算的，完全没看关节要转
+        # 多少度。末端 4cm 的指令可能让某个关节转过 40% 行程，2 秒内跑完就是
+        # 20%/s（smoothstep 峰值 ×1.5 = 30%/s），是正常限速的两倍，看起来像"飞
+        # 过去"。这里按最大关节跨度反推最短时长，任何路径都不会超速。
+        max_span = 0.0
+        for short, start_pct in start.items():
+            max_span = max(max_span, abs(end_pct[short] - start_pct) / 100.0)
+        min_duration = 1.5 * max_span / ARM_MAX_JOINT_FRAC_PER_S
+        if duration < min_duration:
+            duration = min_duration
+            self.log(f"按关节限速拉长动作时长至 {duration:.2f}s（最大跨度 {max_span * 100:.0f}%）",
+                     "warn")
+
         self.arm_motion = {
             "start": start,
             "end": {short: clamp(float(pct), 0.0, 100.0)
@@ -547,6 +586,8 @@ class BaseBackend:
         pose = forward_kinematics(pcts, self.gripper_max_mm, side=self.arm_side)
         return {
             "side": self.arm_side,
+            "table_height_m": self.table_height_m,
+            "table_clearance_m": self.table_clearance_m,
             "ee": {"x": round(pose.x, 4), "y": round(pose.y, 4), "z": round(pose.z, 4)},
             "gripper_mm": round(pose.gripper_mm, 1),
             "roll_deg": round(pose.roll_deg, 1),
@@ -589,6 +630,17 @@ class BaseBackend:
             # 目标点不可达时，逆解会把关节投影到边界，投影结果可能把末端推向
             # **相反方向**（实测：请求向左 5cm，实际得到向右 5cm）。这种"求你往左、
             # 它往右"的静默反向必须拒绝，否则操作者会以为方向搞反了。
+            # 桌面约束：末端不许低于桌面（+ 余量）。这是不需要任何传感器的
+            # 环境碰撞防线，只要标定过一次桌面高度。
+            if self.table_height_m is not None:
+                floor = self.table_height_m + self.table_clearance_m
+                if result.target_ee[2] < floor:
+                    return {"ok": False,
+                            "message": (f"会低于桌面：目标 z={result.target_ee[2] * 100:.1f} cm "
+                                        f"< 下限 {floor * 100:.1f} cm（桌面 "
+                                        f"{self.table_height_m * 100:.1f} + 余量 "
+                                        f"{self.table_clearance_m * 100:.0f} cm），已拒绝")}
+
             dot = sum(a * b for a, b in zip(result.applied, delta))
             if dot < 0:
                 return {"ok": False,
@@ -822,16 +874,16 @@ class BaseBackend:
                 # 名义速率 × 本 tick 的真实时长；dt 已夹在 0.3–3 个周期之间
                 rate = MAX_SLEW_FRAC * CONTROL_HZ * self._tick_dt
                 step = max(1.0, span * rate)
-                before = joint.goal
                 delta = joint.target - joint.goal
                 if abs(delta) <= step:
                     joint.goal = joint.target
                 else:
                     joint.goal += int(np.sign(delta) * step)
-                # 只写这一 tick 真的变了的关节。原来每 tick 把全部 14 个关节
-                # 重写一遍，空闲时也在 30Hz 灌总线：多出来的往返时间会挤占
-                # 控制周期，表现为动作一顿一顿。
-                if joint.goal != before:
+                # 和"最后真正写进总线的值"比较，而不是和上一 tick 的内存值比较。
+                # 轨迹路径（arm.move / reset）是直接改 joint.goal 的，那时
+                # target-goal 恒为 0，若用内存值判断会判定"没变化"而永远不写，
+                # 动作就会报成功但舵机一条指令都收不到。
+                if joint.goal != joint.sent:
                     goals[name] = int(joint.goal)
             # 必须 merge，不能直接赋值：left_arm_* 和 head_* 都在 bus1 上，
             # 直接赋值会让后处理的分组覆盖前一个分组的目标，
@@ -1087,6 +1139,11 @@ class RealBackend(BaseBackend):
                 self.error = f"write failed: {exc}"
                 self.log(self.error, "error")
                 return
+            # 写成功了才记账；写失败时不动 sent，下个 tick 会重发同一批目标
+            for name, raw in goals.items():
+                joint = self.joints.get(name)
+                if joint is not None:
+                    joint.sent = raw
         if not self.torque:
             return
         # base: body velocities -> raw wheel speeds

@@ -66,7 +66,11 @@ L2 = 0.13490              # elbow axis -> wrist pitch axis
 L3 = 0.06010              # wrist pitch axis -> Fixed_Jaw origin
 
 # Shoulder pan axis in the contract base frame (see module docstring).
-SHOULDER_BASE = (0.09, 0.1952, 0.4780)
+# 肩部基准点 = **lift 轴**的位置，不是 pan 轴。
+# 2026-12-12 对照 URDF 发现：pan 轴在 (0.09, 0.1952, 0.4780)，lift 轴在其上方
+# (0.1206, 0.1952, 0.5805) —— 中间有 10cm 立架。旧值用的是 pan 轴，导致末端
+# z 整体偏低 10cm，桌面高度约束会因此完全错位。
+SHOULDER_BASE = (0.1206, 0.1952, 0.5805)
 
 # 右臂肩部基准点是左臂关于 xz 平面的镜像。
 SHOULDER_BASE_Y_RIGHT = -SHOULDER_BASE[1]

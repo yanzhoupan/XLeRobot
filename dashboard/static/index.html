@@ -44,7 +44,7 @@
   }
 })();
 </script>
-<link rel="stylesheet" href="/static/app.css?v=20261213b"
+<link rel="stylesheet" href="/static/app.css?v=20261213d"
       onerror="this.onerror=null;this.href='app.css';">
 <!-- calibration tab assets. /static/* is served by dashboard/server.py; the inline
      onerror fallbacks keep direct file:// opening (screenshots) and a plain
@@ -784,15 +784,14 @@
   });
   // 工作姿态：把两条臂展开到工作空间中间，方便用 base 坐标系做位移指令。
   // 收纳位（折叠）几乎贴在工作空间边界上，横移基本都是"不可达"。
-  // 2026-12-12 扫描得出：这个姿态下前后左右上下 6 个方向各 5cm 全部可达，
-  // 末端落在肩高（z≈0.478）、肩前约 26cm。收纳位（折叠）几乎全在边界上，
-  // 不适合做位移指令，所以单独给一个工作位。
+  // 六向各 5cm 全部可达且都是满量程（不是被边界截断的）；末端约肩前 20cm。
+  // 收纳位（折叠）几乎贴在工作空间边界上，不适合做位移指令。
   const WORK_POSE = {
-    shoulder_pan: 50, shoulder_lift: 35,
-    elbow_flex: 50, wrist_flex: 60, wrist_roll: 50,
+    shoulder_pan: 50, shoulder_lift: 25,
+    elbow_flex: 80, wrist_flex: 70, wrist_roll: 50,
   };
   $("btnWorkPose").addEventListener("click", () => {
-    if (!confirm("把两条手臂展开到工作姿态？\n\n肩 55% · 肘 15% · 腕 55% · pan 50%\n（夹爪不动）")) return;
+    if (!confirm("把两条手臂展开到工作姿态？\n\n肩 25% · 肘 80% · 腕 70% · pan 50%\n（夹爪不动）")) return;
     for (const side of ["left", "right"]) {
       for (const [joint, pct] of Object.entries(WORK_POSE)) {
         send({ type: "joint", name: side + "_arm_" + joint, pct });
