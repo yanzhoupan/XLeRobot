@@ -119,6 +119,10 @@ ARM_MAX_SPEED_MPS = 0.03          # end-effector speed cap, 3 cm/s
 # 关节空间的硬上限（占行程比例/秒）。与 MAX_SLEW_FRAC*CONTROL_HZ 同口径，
 # 保证不管是 trajectory 还是 slew 路径，关节都不会超过这个速度。
 ARM_MAX_JOINT_FRAC_PER_S = 0.15
+# 夹爪的 pct→行程比和臂关节完全不同：同样是 5%/s，臂关节看起来是慢转，
+# 夹爪却是牙口快速合拢。夹爪单独压到 1.5%/s。
+JOINT_RATE_CAPS = {"gripper": 0.015}
+LIMITS_FILE = REPO / "calibration" / "limits.json"
 ARM_WATCHDOG_S = 20.0             # one command may not stay busy longer than this
 ARM_ROLL_MAX_DEG = 90.0           # one roll command
 ARM_LOAD_STOP = 400               # same raw threshold as calibration.py
@@ -135,6 +139,36 @@ ARM_SETTLE_GRACE_S = 3.0          # after the profile ends, give the servo this 
 ARM_SETTLE_FRAC = 0.005           # ... and tolerate 0.5 % of travel as following error
 ARM_HOME_EE = (0.29, 0.1952, 0.55)  # base frame; ~70 % reach, +-5 cm reachable
 GRIPPER_MAX_MM = float(os.environ.get("XLEROBOT_GRIPPER_MAX_MM", "70"))
+
+
+def _rate_for(global_frac: float, name: str) -> float:
+    """该关节实际生效的速度上限（占行程比例/秒）。"""
+    for key, cap in JOINT_RATE_CAPS.items():
+        if key in name:
+            return min(global_frac, cap)
+    return global_frac
+
+
+def _load_rate_limit() -> float:
+    """从 limits.json 读回上次设定的限速；缺失或损坏则用默认值。"""
+    try:
+        data = json.loads(LIMITS_FILE.read_text(encoding="utf-8"))
+        v = float(data["max_joint_frac_per_s"])
+        if 0.005 <= v <= 0.30:
+            return v
+    except Exception:  # noqa: BLE001 - 读不到就用默认
+        pass
+    return ARM_MAX_JOINT_FRAC_PER_S
+
+
+def _save_rate_limit(frac: float) -> None:
+    try:
+        LIMITS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        LIMITS_FILE.write_text(
+            json.dumps({"max_joint_frac_per_s": frac}, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+    except Exception:  # noqa: BLE001 - 存不下来不该影响运行
+        pass
 
 
 def pretty(name: str) -> str:
@@ -234,7 +268,7 @@ class BaseBackend:
         # 有了它，"末端不低于桌面"就是一条零成本的碰撞约束，不需要深度相机。
         # 关节速度上限（占行程比例/秒），运行时可调。
         # 0.15 = 15%/s（常规），调试/演示可以调到 0.03（3%/s，40% 的行程要 13 秒）。
-        self.max_joint_frac_per_s = ARM_MAX_JOINT_FRAC_PER_S
+        self.max_joint_frac_per_s = _load_rate_limit()
         self.table_height_m: float | None = None
         self.scene_name: str | None = None
         self.table_clearance_m = 0.02     # 末端与桌面至少留 2cm
@@ -437,7 +471,9 @@ class BaseBackend:
             if not math.isfinite(v) or not (0.01 <= v <= 0.30):
                 return {"ok": False, "message": "速度需在 0.01 – 0.30 之间（1%/s – 30%/s）"}
             self.max_joint_frac_per_s = v
-            self.log(f"关节限速设为 {v * 100:.1f}%/s", "warn" if v < 0.10 else "info")
+            _save_rate_limit(v)
+            self.log(f"关节限速设为 {v * 100:.1f}%/s（已保存，重启后仍然有效）",
+                     "warn" if v < 0.10 else "info")
             return {"ok": True, "max_joint_frac_per_s": v}
 
     def list_scenes(self) -> list[dict]:
@@ -590,7 +626,10 @@ class BaseBackend:
         max_span = 0.0
         for short, start_pct in start.items():
             max_span = max(max_span, abs(end_pct[short] - start_pct) / 100.0)
-        min_duration = 1.5 * max_span / self.max_joint_frac_per_s
+        eff = self.max_joint_frac_per_s
+        for short in start:
+            eff = min(eff, JOINT_RATE_CAPS.get(short, self.max_joint_frac_per_s))
+        min_duration = 1.5 * max_span / eff
         if duration < min_duration:
             duration = min_duration
             self.log(f"按关节限速拉长动作时长至 {duration:.2f}s（最大跨度 {max_span * 100:.0f}%）",
@@ -1004,8 +1043,11 @@ class BaseBackend:
                 joint = self.joints[name]
                 span = max(1, joint.hi - joint.lo)
                 # 名义速率 × 本 tick 的真实时长；dt 已夹在 0.3–3 个周期之间
-                rate = self.max_joint_frac_per_s * self._tick_dt
-                step = max(1.0, span * rate)
+                rate = _rate_for(self.max_joint_frac_per_s, name) * self._tick_dt
+                # 不要 max(1.0, ...)：那会让"每拍至少走 1 个计数"成为地板，
+                # 小行程的夹爪因此永远慢于约 2%/s。浮点累加已经能处理
+                # 亚计数步长（target 会在几次 tick 后跨过取整边界）。
+                step = max(span * rate, 1e-9)
                 # 浮点累加、写入时才取整。用整数累加会把 2.4 截成 2，
                 # 每 tick 丢掉 0.4，运动就变成"走走停停"的微抖。
                 before = joint.goal
