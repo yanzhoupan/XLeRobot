@@ -119,9 +119,10 @@ ARM_MAX_SPEED_MPS = 0.03          # end-effector speed cap, 3 cm/s
 # 关节空间的硬上限（占行程比例/秒）。与 MAX_SLEW_FRAC*CONTROL_HZ 同口径，
 # 保证不管是 trajectory 还是 slew 路径，关节都不会超过这个速度。
 ARM_MAX_JOINT_FRAC_PER_S = 0.15
-# 夹爪的 pct→行程比和臂关节完全不同：同样是 5%/s，臂关节看起来是慢转，
-# 夹爪却是牙口快速合拢。夹爪单独压到 1.5%/s。
-JOINT_RATE_CAPS = {"gripper": 0.015}
+# 夹爪的 pct→行程比和臂关节不同。压到 1.5%/s 时张合要半分钟，明显过慢；
+# 5%/s（45% 行程约 9 秒）是"能看清、但不拖沓"的位置。力矩上限加上之后，
+# 速度已经不再是主要风险来源。
+JOINT_RATE_CAPS = {"gripper": 0.05}
 # 力矩上限（0–1000 = 0–100%）。这是**硬件级**保护：
 # 舵机自己限制出力，主机采样多慢都不会漏，也不会因为软件 bug 失效。
 # 实测 STS3215 的 Torque_Limit(48) 可直接读写、无需解锁 EEPROM，
