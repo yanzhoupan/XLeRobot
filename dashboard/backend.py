@@ -34,6 +34,7 @@ from typing import Any
 
 import numpy as np
 
+import collision
 from arm_kinematics import (
     ARM_JOINTS,
     IK_JOINTS,
@@ -43,6 +44,7 @@ from arm_kinematics import (
     gripper_width_to_pct,
     inverse_kinematics,
     joint_pct,
+    link_points,
     roll_deg_from_pct,
     roll_delta_to_pct,
 )
@@ -220,6 +222,9 @@ class BaseBackend:
         self._tick_dt = 1.0 / CONTROL_HZ
         # 桌面高度（base 系 z）。None = 未标定，约束关闭。
         # 有了它，"末端不低于桌面"就是一条零成本的碰撞约束，不需要深度相机。
+        # 关节速度上限（占行程比例/秒），运行时可调。
+        # 0.15 = 15%/s（常规），调试/演示可以调到 0.03（3%/s，40% 的行程要 13 秒）。
+        self.max_joint_frac_per_s = ARM_MAX_JOINT_FRAC_PER_S
         self.table_height_m: float | None = None
         self.table_clearance_m = 0.02     # 末端与桌面至少留 2cm
         self.torque_warn: list[str] = []
@@ -383,6 +388,19 @@ class BaseBackend:
             self.log(f"指令台目标改为{'左' if side == 'left' else '右'}臂", "info")
             return {"ok": True, "side": side}
 
+    def set_max_joint_rate(self, frac) -> dict:
+        """设置关节速度上限（占行程比例/秒）。调试时用它把动作放慢。"""
+        with self.lock:
+            try:
+                v = float(frac)
+            except (TypeError, ValueError):
+                return {"ok": False, "message": "速度必须是数字（占行程比例/秒）"}
+            if not math.isfinite(v) or not (0.01 <= v <= 0.30):
+                return {"ok": False, "message": "速度需在 0.01 – 0.30 之间（1%/s – 30%/s）"}
+            self.max_joint_frac_per_s = v
+            self.log(f"关节限速设为 {v * 100:.1f}%/s", "warn" if v < 0.10 else "info")
+            return {"ok": True, "max_joint_frac_per_s": v}
+
     def set_table_height(self, height_m) -> dict:
         """记录桌面高度；传 None 关闭该约束。"""
         with self.lock:
@@ -400,6 +418,30 @@ class BaseBackend:
             self.log(f"桌面高度设为 {h * 100:.1f} cm（末端最低 {h * 100 + self.table_clearance_m * 100:.1f} cm）")
             return {"ok": True, "table_height_m": h,
                     "min_ee_z": h + self.table_clearance_m}
+
+    def _pcts_for(self, side: str) -> dict[str, float]:
+        """指定一侧的 6 个关节百分比（与 arm_side 无关）。"""
+        out = {}
+        for short in ARM_JOINTS:
+            joint = self.joints.get(f"{side}_arm_{short}")
+            out[short] = joint.pct if joint is not None else 50.0
+        return out
+
+    def _collision_error_locked(self, overrides: dict[str, float] | None = None) -> str | None:
+        """自碰撞检查；返回错误说明或 None。
+
+        ``overrides`` 是"将要下发"的关节目标（全名 -> pct），用来检查动作
+        **结束之后**的姿态，而不是当前姿态。
+        """
+        left = self._pcts_for("left")
+        right = self._pcts_for("right")
+        for name, pct in (overrides or {}).items():
+            if name.startswith("left_arm_"):
+                left[name[len("left_arm_"):]] = pct
+            elif name.startswith("right_arm_"):
+                right[name[len("right_arm_"):]] = pct
+        result = collision.check(link_points(left, "left"), link_points(right, "right"))
+        return None if result["ok"] else result["message"]
 
     def _arm_name(self, short: str) -> str:
         return f"{self.arm_prefix}{short}"
@@ -485,7 +527,7 @@ class BaseBackend:
         max_span = 0.0
         for short, start_pct in start.items():
             max_span = max(max_span, abs(end_pct[short] - start_pct) / 100.0)
-        min_duration = 1.5 * max_span / ARM_MAX_JOINT_FRAC_PER_S
+        min_duration = 1.5 * max_span / self.max_joint_frac_per_s
         if duration < min_duration:
             duration = min_duration
             self.log(f"按关节限速拉长动作时长至 {duration:.2f}s（最大跨度 {max_span * 100:.0f}%）",
@@ -649,6 +691,10 @@ class BaseBackend:
                                     "再用关节面板把肩抬到 50%、肘放到 0%）。")}
 
             end = {short: result.target_pct[short] for short in IK_JOINTS}
+            blocked = self._collision_error_locked(
+                {self._arm_name(short): pct for short, pct in end.items()})
+            if blocked is not None:
+                return {"ok": False, "message": blocked}
             self._start_arm_motion_locked(end, self._arm_duration(result.applied_norm), "move")
             self.arm_last_error = None
             return {
@@ -781,6 +827,10 @@ class BaseBackend:
                 self.log("arm.reset: home unreachable, falling back to all_mid", "warn")
                 return {"ok": True, "message": "已回中位（home 不可达，使用 all_mid）"}
             end = {short: result.target_pct[short] for short in IK_JOINTS}
+            blocked = self._collision_error_locked(
+                {self._arm_name(short): pct for short, pct in end.items()})
+            if blocked is not None:
+                return {"ok": False, "message": blocked}
             self._start_arm_motion_locked(end, self._arm_duration(result.applied_norm), "reset")
             self.arm_last_error = None
             self.log("arm.reset: home pose", "info")
@@ -872,7 +922,7 @@ class BaseBackend:
                 joint = self.joints[name]
                 span = max(1, joint.hi - joint.lo)
                 # 名义速率 × 本 tick 的真实时长；dt 已夹在 0.3–3 个周期之间
-                rate = MAX_SLEW_FRAC * CONTROL_HZ * self._tick_dt
+                rate = self.max_joint_frac_per_s * self._tick_dt
                 step = max(1.0, span * rate)
                 delta = joint.target - joint.goal
                 if abs(delta) <= step:

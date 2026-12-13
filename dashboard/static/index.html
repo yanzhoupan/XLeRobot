@@ -44,7 +44,7 @@
   }
 })();
 </script>
-<link rel="stylesheet" href="/static/app.css?v=20261213d"
+<link rel="stylesheet" href="/static/app.css?v=20261213e"
       onerror="this.onerror=null;this.href='app.css';">
 <!-- calibration tab assets. /static/* is served by dashboard/server.py; the inline
      onerror fallbacks keep direct file:// opening (screenshots) and a plain
@@ -181,6 +181,11 @@
       <div class="panel-head">
         <h2>关节</h2>
         <div class="panel-tools">
+          <select id="armSpeedSel" class="btn small" title="关节速度上限" style="padding:0 6px;height:24px">
+            <option value="0.03">慢 3%/s</option>
+            <option value="0.08" selected>中 8%/s</option>
+            <option value="0.15">快 15%/s</option>
+          </select>
           <button class="btn small" id="btnHome">回到初始姿态</button>
           <button class="btn small" id="btnWorkPose">工作姿态</button>
           <button class="btn small" id="btnRecordHome">记录为初始姿态</button>
@@ -799,6 +804,20 @@
     }
     log("已下发工作姿态（两条臂）");
   });
+
+  // 关节速度上限：调试时用"慢"，明显更安全
+  const armSpeedSel = $("armSpeedSel");
+  if (armSpeedSel) {
+    const savedSpeed = localStorage.getItem("xlerobot_arm_speed");
+    if (savedSpeed) armSpeedSel.value = savedSpeed;
+    const applySpeed = () => {
+      const frac = parseFloat(armSpeedSel.value) || 0.08;
+      send({ type: "set_speed", frac });
+      localStorage.setItem("xlerobot_arm_speed", armSpeedSel.value);
+    };
+    armSpeedSel.addEventListener("change", applySpeed);
+    send({ type: "set_speed", frac: parseFloat(armSpeedSel.value) || 0.08 });
+  }
 
   $("btnRecordHome").addEventListener("click", () => {
     if (!state.last) { toast("还没连上，读不到姿态", true); return; }

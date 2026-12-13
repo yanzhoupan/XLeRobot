@@ -396,6 +396,23 @@ class Service:
             elif kind == "disconnect":
                 await asyncio.to_thread(self.backend.disconnect)
                 self.broadcast_state()
+            elif kind == "set_speed":
+                result = self.backend.set_max_joint_rate(data.get("frac"))
+                out.append({"type": "log", **(
+                    {"level": "info", "msg": f"关节限速 {result['max_joint_frac_per_s'] * 100:.1f}%/s"}
+                    if result.get("ok") else
+                    {"level": "error", "msg": result.get("message", "设置失败")})})
+            elif kind == "set_table_height":
+                result = self.backend.set_table_height(data.get("value"))
+                if result.get("ok"):
+                    msg = {"level": "info",
+                           "msg": ("桌面高度约束已关闭" if result.get("table_height_m") is None
+                                   else f"桌面高度 {result['table_height_m'] * 100:.1f} cm，"
+                                        f"末端最低 {result['min_ee_z'] * 100:.1f} cm")}
+                else:
+                    msg = {"level": "error", "msg": result.get("message", "设置失败")}
+                out.append({"type": "log", **msg})
+                self.broadcast_state()
             elif kind == "poweroff":
                 # 需要 /etc/polkit-1/rules.d/49-xlerobot-poweroff.rules 授权
                 # （只允许 andrew 用户执行 power-off 这一个动作）。

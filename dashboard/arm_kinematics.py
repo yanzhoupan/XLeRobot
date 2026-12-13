@@ -273,6 +273,36 @@ def _tool_angle(pcts: Mapping[str, float]) -> float:
             + pct_to_angle("wrist_flex", joint_pct(pcts, "wrist_flex")))
 
 
+def link_points(pcts: Mapping[str, float], side: str = "left") -> dict[str, tuple[float, float, float]]:
+    """各关节原点在 base 系下的位置（肩/肘/腕/末端）。
+
+    与 forward_kinematics 用同一套几何，所以和已验证的平面模型自洽 ——
+    自碰撞检测必须用被实测验证过的模型，不能用未验证的那套。
+    """
+    sby = SHOULDER_BASE_Y_RIGHT if side == "right" else SHOULDER_BASE[1]
+    pan_sign = PAN_SIGN * (-1.0 if (side == "right" and ARM_MIRROR_PAN) else 1.0)
+    pan = pan_sign * pct_to_angle("shoulder_pan", joint_pct(pcts, "shoulder_pan"))
+    lift = pct_to_angle("shoulder_lift", joint_pct(pcts, "shoulder_lift"))
+    elbow = pct_to_angle("elbow_flex", joint_pct(pcts, "elbow_flex"))
+    wrist = pct_to_angle("wrist_flex", joint_pct(pcts, "wrist_flex"))
+    sx, sz = SHOULDER_BASE[0], SHOULDER_BASE[2]
+
+    def at(radial: float, height: float):
+        return (sx + radial * math.cos(pan), sby + radial * math.sin(pan), height)
+
+    r1, z1 = L1 * math.cos(lift), sz + L1 * math.sin(lift)
+    r2, z2 = (r1 + L2 * math.cos(lift + elbow),
+              z1 + L2 * math.sin(lift + elbow))
+    r3, z3 = (r2 + L3 * math.cos(lift + elbow + wrist),
+              z2 + L3 * math.sin(lift + elbow + wrist))
+    return {
+        "shoulder": (sx, sby, sz),
+        "elbow": at(r1, z1),
+        "wrist": at(r2, z2),
+        "tcp": at(r3, z3),
+    }
+
+
 def inverse_kinematics(pcts: Mapping[str, float], delta: tuple[float, float, float],
                         side: str = "left") -> IKResult:
     """Solve a small base-frame translation for the four positioning joints.
