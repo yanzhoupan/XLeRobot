@@ -44,7 +44,7 @@
   }
 })();
 </script>
-<link rel="stylesheet" href="/static/app.css?v=20261213f"
+<link rel="stylesheet" href="/static/app.css?v=20261213g"
       onerror="this.onerror=null;this.href='app.css';">
 <!-- calibration tab assets. /static/* is served by dashboard/server.py; the inline
      onerror fallbacks keep direct file:// opening (screenshots) and a plain
@@ -765,14 +765,36 @@
                        : "连接请求已发送（串口留空，由服务端自动识别）");
   });
 
-  // 正常关机：代替"直接长按 C300 断电"。断电时若正在写 SD 卡，文件系统可能损坏
-  // （本次会话就发生过一次网络配置丢失）。
-  $("btnPoweroff").addEventListener("click", () => {
-    if (!confirm("确认让树莓派正常关机？\n\n" +
-                 "· 建议先点「回到初始姿态」，否则关机时松力矩手臂会下垂\n" +
-                 "· 看到绿灯熄灭后再关闭 C300 电源")) return;
+  // 正常关机：代替"直接长按 C300 断电"。
+  //
+  // 这里**不用 confirm()**：浏览器在多次弹框后会"阻止此页面再创建对话框"，
+  // 之后 confirm() 直接返回 false —— 点了等于没点，也没有任何提示。
+  // 改成页内两步确认：第一次点变红并显示"确认关机？"，6 秒内再点一次才生效。
+  const powerBtn = $("btnPoweroff");
+  let powerArmedUntil = 0;
+  let powerTimer = null;
+  const resetPower = () => {
+    powerArmedUntil = 0;
+    powerBtn.textContent = "关机";
+    powerBtn.classList.remove("danger");
+    if (powerTimer) { clearTimeout(powerTimer); powerTimer = null; }
+  };
+  powerBtn.addEventListener("click", () => {
+    const now = Date.now();
+    if (now > powerArmedUntil) {
+      powerArmedUntil = now + 6000;
+      powerBtn.textContent = "确认关机？";
+      powerBtn.classList.add("danger");
+      log("再点一次「确认关机？」即可关机（6 秒内有效）", "warn");
+      if (powerTimer) clearTimeout(powerTimer);
+      powerTimer = setTimeout(resetPower, 6000);
+      return;
+    }
+    resetPower();
+    powerBtn.textContent = "关机中…";
+    powerBtn.disabled = true;
     send({ type: "poweroff" });
-    log("正在关机…绿灯熄灭后再关 C300", "warn");
+    log("已发送关机指令，等待系统断电（绿灯熄灭后再关 C300）", "warn");
   });
   // 急停/解除急停合并：同一时刻只会有一个动作有意义，分两个按钮纯属占地方。
   $("btnEstop").addEventListener("click", () => {
