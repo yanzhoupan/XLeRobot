@@ -121,6 +121,13 @@ ARM_MAX_JOINT_FRAC_PER_S = 0.15
 ARM_WATCHDOG_S = 20.0             # one command may not stay busy longer than this
 ARM_ROLL_MAX_DEG = 90.0           # one roll command
 ARM_LOAD_STOP = 400               # same raw threshold as calibration.py
+# 运动中判"撞上了"的阈值。比 ARM_LOAD_STOP 低：正常加速的瞬态负载通常 <200，
+# 400 已经顶了一会儿才会到，碰撞要更早停。
+# 相邻两次采样（0.1s）之间负载的**跳变量**超过它，判为碰撞。
+# 正常加减速的负载变化是几十量级，撞上是一次几百。
+ARM_COLLISION_JUMP = 150
+# 贴着机械限位持续受力（平稳，不是碰撞）的提醒阈值
+ARM_LIMIT_LOAD = 150
 ARM_TEMP_STOP_C = 50.0            # same threshold as calibration.py
 ARM_SETTLE_RAW = 1                # one raw tick counts as "at target"
 ARM_SETTLE_GRACE_S = 3.0          # after the profile ends, give the servo this long
@@ -265,25 +272,53 @@ class BaseBackend:
         raise NotImplementedError
 
     # -- commands --------------------------------------------------------
-    def set_joint_pct(self, name: str, pct: float) -> None:
+    def _joint_move_blocked_locked(self, name: str, pct: float) -> str | None:
+        """关节点动的自碰撞检查，带"逃逸"规则。
+
+        只要目标姿态比当前姿态**更安全**就放行 —— 否则一旦已经陷在碰撞里，
+        任何动作都会被拒绝，手臂就再也退不出来了。
+        """
+        if not (name.startswith("left_arm_") or name.startswith("right_arm_")):
+            return None
+        target_gap = self._collision_gap_locked({name: pct})
+        if target_gap >= collision.DEFAULT_MARGIN_M:
+            return None
+        current_gap = self._collision_gap_locked()
+        if target_gap > current_gap + 1e-4:
+            self.log(f"自碰撞：允许退让动作（间隙 {current_gap * 100:.1f} → "
+                     f"{target_gap * 100:.1f} cm）", "warn")
+            return None
+        return (f"自碰撞：{pretty(name)} 目标姿态间隙 {target_gap * 100:.1f} cm，"
+                f"小于安全间隙 {collision.DEFAULT_MARGIN_M * 100:.0f} cm，已拒绝")
+
+    def set_joint_pct(self, name: str, pct: float) -> dict:
         with self.lock:
             joint = self.joints.get(name)
             if joint is None:
-                return
+                return {"ok": False, "message": f"未知关节 {name}"}
+            blocked = self._joint_move_blocked_locked(name, pct)
+            if blocked is not None:
+                return {"ok": False, "message": blocked}
             if name.startswith(self.arm_prefix):
                 self._cancel_arm_locked(stop=False)
             joint.target = joint.pct_to_raw(pct)
             self.estop = False
+            return {"ok": True}
 
-    def nudge(self, name: str, delta_pct: float) -> None:
+    def nudge(self, name: str, delta_pct: float) -> dict:
         with self.lock:
             joint = self.joints.get(name)
             if joint is None:
-                return
+                return {"ok": False, "message": f"未知关节 {name}"}
+            target = joint.target_pct + delta_pct
+            blocked = self._joint_move_blocked_locked(name, target)
+            if blocked is not None:
+                return {"ok": False, "message": blocked}
             if name.startswith(self.arm_prefix):
                 self._cancel_arm_locked(stop=False)
-            joint.target = joint.pct_to_raw(joint.target_pct + delta_pct)
+            joint.target = joint.pct_to_raw(target)
             self.estop = False
+            return {"ok": True}
 
     def all_mid(self) -> None:
         with self.lock:
@@ -427,7 +462,7 @@ class BaseBackend:
             out[short] = joint.pct if joint is not None else 50.0
         return out
 
-    def _collision_error_locked(self, overrides: dict[str, float] | None = None) -> str | None:
+    def _collision_gap_locked(self, overrides: dict[str, float] | None = None) -> float:
         """自碰撞检查；返回错误说明或 None。
 
         ``overrides`` 是"将要下发"的关节目标（全名 -> pct），用来检查动作
@@ -440,8 +475,15 @@ class BaseBackend:
                 left[name[len("left_arm_"):]] = pct
             elif name.startswith("right_arm_"):
                 right[name[len("right_arm_"):]] = pct
-        result = collision.check(link_points(left, "left"), link_points(right, "right"))
-        return None if result["ok"] else result["message"]
+        return collision.clearance(link_points(left, "left"),
+                                    link_points(right, "right"))["clearance_m"]
+
+    def _collision_message_locked(self, overrides=None) -> str | None:
+        gap = self._collision_gap_locked(overrides)
+        if gap >= collision.DEFAULT_MARGIN_M:
+            return None
+        return (f"自碰撞：最小间隙 {gap * 100:.1f} cm，小于安全间隙 "
+                f"{collision.DEFAULT_MARGIN_M * 100:.0f} cm，已拒绝")
 
     def _arm_name(self, short: str) -> str:
         return f"{self.arm_prefix}{short}"
@@ -691,7 +733,7 @@ class BaseBackend:
                                     "再用关节面板把肩抬到 50%、肘放到 0%）。")}
 
             end = {short: result.target_pct[short] for short in IK_JOINTS}
-            blocked = self._collision_error_locked(
+            blocked = self._collision_message_locked(
                 {self._arm_name(short): pct for short, pct in end.items()})
             if blocked is not None:
                 return {"ok": False, "message": blocked}
@@ -827,7 +869,7 @@ class BaseBackend:
                 self.log("arm.reset: home unreachable, falling back to all_mid", "warn")
                 return {"ok": True, "message": "已回中位（home 不可达，使用 all_mid）"}
             end = {short: result.target_pct[short] for short in IK_JOINTS}
-            blocked = self._collision_error_locked(
+            blocked = self._collision_message_locked(
                 {self._arm_name(short): pct for short, pct in end.items()})
             if blocked is not None:
                 return {"ok": False, "message": blocked}
@@ -954,7 +996,9 @@ class RealBackend(BaseBackend):
         self.calibration_dir = calibration_dir   # None = repo first, then cache
         self._last_goal_written: dict[str, int] = {}
         self._last_arm_health = 0.0
-        self._arm_health_registers_ok = True
+        self._arm_health_fails = 0
+        self._prev_loads: dict[str, int] = {}
+        self._limit_warned: dict[str, float] = {}
 
     def connect(self, port1: str, port2: str, robot_id: str = "my_xlerobot") -> None:
         if self.connected:
@@ -1091,10 +1135,17 @@ class RealBackend(BaseBackend):
         rather than breaking normal position control; the other safety checks
         (E-stop / torque / error) still apply.
         """
-        if not self._arm_health_registers_ok:
-            return
+        # 不再因为一次读失败就永久关闭轮询：启动瞬间总线还没稳，第一次读取
+        # 很容易失败，那样负载/温度会一直是 0，碰撞判据也就失效了。
         now = time.monotonic()
-        if now - self._last_arm_health < 1.0:
+        moving = bool(self.arm_busy) or any(
+            abs(j.target - j.goal) > 0 for j in (self.joints.get(n) for n in self.joints)
+            if j is not None)
+        # 有动作时 10Hz（碰撞必须及时停），空闲 1Hz。
+        # num_retry 从 0 提到 1：之前的 10Hz 试验里 num_retry=0 的读失败会静默
+        # 返回 0，负载全变 0、碰撞判据失效。提频必须同时加重试。
+        interval = 0.10 if moving else 1.0
+        if now - self._last_arm_health < interval:
             return
         self._last_arm_health = now
         # 两条总线、所有位置模式的关节都读一遍：负载/温度是判断"某个关节是不是
@@ -1107,12 +1158,19 @@ class RealBackend(BaseBackend):
             for bus, names in ((self.robot.bus1, bus1_names), (self.robot.bus2, bus2_names)):
                 if not names:
                     continue
-                loads.update(bus.sync_read("Present_Load", names, normalize=False, num_retry=0))
-                temps.update(bus.sync_read("Present_Temperature", names, normalize=False, num_retry=0))
-        except Exception as exc:  # noqa: BLE001 - optional diagnostic registers
-            self._arm_health_registers_ok = False
-            self.log(f"load/temperature poll unavailable: {exc}", "warn")
+                loads.update(bus.sync_read("Present_Load", names, normalize=False, num_retry=1))
+                temps.update(bus.sync_read("Present_Temperature", names, normalize=False, num_retry=1))
+        except Exception as exc:  # noqa: BLE001 - 诊断寄存器，失败不能让循环挂掉
+            self._arm_health_fails += 1
+            if self._arm_health_fails == 1:
+                self.log(f"负载/温度读取失败，将重试：{exc}", "warn")
+            if self._arm_health_fails >= 20:
+                # 连续失败就先退避，别把总线塞满
+                self._last_arm_health = now + 5.0
             return
+        self._arm_health_fails = 0
+        self._prev_loads: dict[str, int] = {}
+        self._limit_warned: dict[str, float] = {}
         for name, value in loads.items():
             joint = self.joints.get(name)
             if joint is not None:
@@ -1131,6 +1189,46 @@ class RealBackend(BaseBackend):
             if abs(int(value)) & 0x3FF > ARM_LOAD_STOP:
                 self.arm_safety_stop = f"负载超限: {name} load={int(value)} > {ARM_LOAD_STOP}"
                 break
+
+        # 碰撞停机：看负载的**突增**，不看绝对值。
+        # 绝对值判据是错的——抬着手臂时正常持重就有 100 左右，把阈值压到 50
+        # 会把正常持重当成碰撞（实测误判过一次）。撞上的特征是：一两个采样
+        # 周期内负载跳上去，而不是缓慢变化。
+        now_loads = {n: abs(int(v)) & 0x3FF for n, v in loads.items()}
+        if moving:
+            for name, value in now_loads.items():
+                prev = self._prev_loads.get(name)
+                if prev is None:
+                    continue
+                jump = value - prev
+                if jump < ARM_COLLISION_JUMP:
+                    continue
+                joint = self.joints.get(name)
+                label = pretty(name) if joint is not None else name
+                self._cancel_arm_locked(stop=True)
+                self.arm_last_error = (f"疑似碰撞：{label} 负载突增 {prev} → {value}"
+                                       f"（+{jump}），已停机")
+                self.log(self.arm_last_error, "error")
+                break
+
+        # 顶在限位上的提醒：负载高但**平稳**（不是碰撞），常见于姿态贴着
+        # 机械挡块。只提醒一次，不拦动作。
+        for name, value in now_loads.items():
+            joint = self.joints.get(name)
+            if joint is None or joint.group == "base":
+                continue
+            pct = joint.pct
+            near_limit = pct < 2.0 or pct > 98.0
+            if near_limit and value > ARM_LIMIT_LOAD:
+                last = self._limit_warned.get(name, 0.0)
+                if now - last > 60.0:
+                    self._limit_warned[name] = now
+                    self.log(f"{pretty(name)} 在限位附近（{pct:.1f}%）持续受力 {value}，"
+                             f"建议往行程内侧回收 2%", "warn")
+            elif name in self._limit_warned and not near_limit:
+                self._limit_warned.pop(name, None)
+
+        self._prev_loads = now_loads
         if self.arm_safety_stop is None:
             for name, value in arm_temps.items():
                 if int(value) > ARM_TEMP_STOP_C:

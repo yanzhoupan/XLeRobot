@@ -435,9 +435,13 @@ class Service:
 
                 threading.Timer(1.0, _poweroff).start()
             elif kind == "joint":
-                self.backend.set_joint_pct(data["name"], float(data["pct"]))
+                result = self.backend.set_joint_pct(data["name"], float(data["pct"]))
+                if not result.get("ok"):
+                    out.append({"type": "log", "level": "error", "msg": result["message"]})
             elif kind == "nudge":
-                self.backend.nudge(data["name"], float(data.get("delta", 1.0)))
+                result = self.backend.nudge(data["name"], float(data.get("delta", 1.0)))
+                if not result.get("ok"):
+                    out.append({"type": "log", "level": "error", "msg": result["message"]})
             elif kind == "all_mid":
                 self.backend.all_mid()
             elif kind == "home":

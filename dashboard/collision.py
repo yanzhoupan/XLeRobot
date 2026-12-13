@@ -101,6 +101,15 @@ def clearance(left_points: dict, right_points: dict) -> dict:
         for nb, pb, qb, rb in segs_r:
             consider(na, nb, _seg_seg_distance(pa, qa, pb, qb), ra, rb)
 
+    # 同一条臂自己撞自己：手 vs 上臂（这两段不相邻，折叠过度时会碰）
+    for side_segs in (segs_l, segs_r):
+        by = {n.split(".", 1)[1]: (n, p, q, r) for n, p, q, r in side_segs}
+        if "hand" in by and "upper" in by:
+            _, p1, q1, r1 = by["hand"]
+            _, p2, q2, r2 = by["upper"]
+            consider(by["hand"][0], by["upper"][0],
+                     _seg_seg_distance(p1, q1, p2, q2), r1, r2)
+
     # 每条臂 vs 头部球
     for side_segs in (segs_l, segs_r):
         for na, pa, qa, ra in side_segs:
