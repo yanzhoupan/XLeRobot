@@ -183,6 +183,7 @@ class Joint:
     target: int = 0
     goal: int = 0
     sent: int = -1     # 最后一次真正写进总线的 goal（-1 = 从未写过）
+    goal_f: float = 0.0  # goal 的浮点累加值；只在写入时取整
     load: int = 0      # Present_Load 原始值（幅值在低 10 位，bit10 是方向）
     temp: int = 0      # Present_Temperature，摄氏度
 
@@ -562,6 +563,7 @@ class BaseBackend:
             # for a 10 cm move and would trip the 20 s watchdog.
             joint.target = raw
             joint.goal = raw
+            joint.goal_f = float(raw)
         # 关节空间硬限速：时长原先是按"末端移动了多少米"算的，完全没看关节要转
         # 多少度。末端 4cm 的指令可能让某个关节转过 40% 行程，2 秒内跑完就是
         # 20%/s（smoothstep 峰值 ×1.5 = 30%/s），是正常限速的两倍，看起来像"飞
@@ -601,6 +603,7 @@ class BaseBackend:
             raw = joint.pct_to_raw(start + (end - start) * eased)
             joint.target = raw
             joint.goal = raw
+            joint.goal_f = float(raw)
 
     def _arm_settled_locked(self) -> bool:
         for short in ARM_JOINTS:
@@ -966,11 +969,16 @@ class BaseBackend:
                 # 名义速率 × 本 tick 的真实时长；dt 已夹在 0.3–3 个周期之间
                 rate = self.max_joint_frac_per_s * self._tick_dt
                 step = max(1.0, span * rate)
-                delta = joint.target - joint.goal
+                # 浮点累加、写入时才取整。用整数累加会把 2.4 截成 2，
+                # 每 tick 丢掉 0.4，运动就变成"走走停停"的微抖。
+                if joint.goal_f == 0.0:
+                    joint.goal_f = float(joint.goal)
+                delta = joint.target - joint.goal_f
                 if abs(delta) <= step:
-                    joint.goal = joint.target
+                    joint.goal_f = float(joint.target)
                 else:
-                    joint.goal += int(np.sign(delta) * step)
+                    joint.goal_f += np.sign(delta) * step
+                joint.goal = int(round(joint.goal_f))
                 # 和"最后真正写进总线的值"比较，而不是和上一 tick 的内存值比较。
                 # 轨迹路径（arm.move / reset）是直接改 joint.goal 的，那时
                 # target-goal 恒为 0，若用内存值判断会判定"没变化"而永远不写，
@@ -1144,7 +1152,10 @@ class RealBackend(BaseBackend):
         # 有动作时 10Hz（碰撞必须及时停），空闲 1Hz。
         # num_retry 从 0 提到 1：之前的 10Hz 试验里 num_retry=0 的读失败会静默
         # 返回 0，负载全变 0、碰撞判据失效。提频必须同时加重试。
-        interval = 0.10 if moving else 1.0
+        # 只回落到 2Hz：14 个舵机的负载+温度读在 10Hz 时会把总线占满，
+        # 写入被拖慢 —— 实测设定 3%/s 却只走出 0.84%/s，运动也因此发涩。
+        # 平稳运动优先于碰撞采样率；碰撞的最终防线是写入节拍本身。
+        interval = 0.5 if moving else 1.0
         if now - self._last_arm_health < interval:
             return
         self._last_arm_health = now
@@ -1446,6 +1457,7 @@ class DemoBackend(BaseBackend):
             joint.raw = raw
             joint.target = raw
             joint.goal = raw
+            joint.goal_f = float(raw)
 
     def connect(self, **kwargs) -> None:
         self.connected = True
