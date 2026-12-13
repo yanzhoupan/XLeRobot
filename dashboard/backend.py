@@ -318,6 +318,32 @@ class BaseBackend:
         raise NotImplementedError
 
     # -- commands --------------------------------------------------------
+    def _path_gap_locked(self, changes: dict[str, float], steps: int = 12) -> tuple[float, float]:
+        """返回 (当前间隙, 起点→终点路径上的最小间隙)。
+
+        只查终点是不够的：两条臂同时在动时，中间会经过终点都没覆盖的姿态；
+        而且两臂不同步，实际轨迹可能比任何单条指令的终点都更近。
+        """
+        left0, right0 = self._pcts_for("left"), self._pcts_for("right")
+        left1, right1 = dict(left0), dict(right0)
+        for name, pct in changes.items():
+            if name.startswith("left_arm_"):
+                left1[name[len("left_arm_"):]] = pct
+            elif name.startswith("right_arm_"):
+                right1[name[len("right_arm_"):]] = pct
+        current = collision.clearance(link_points(left0, "left"),
+                                      link_points(right0, "right"))["clearance_m"]
+        worst = current
+        for i in range(1, steps + 1):
+            t = i / steps
+            left = {k: left0[k] + (left1[k] - left0[k]) * t for k in left0}
+            right = {k: right0[k] + (right1[k] - right0[k]) * t for k in right0}
+            gap = collision.clearance(link_points(left, "left"),
+                                      link_points(right, "right"))["clearance_m"]
+            if gap < worst:
+                worst = gap
+        return current, worst
+
     def _joint_move_blocked_locked(self, name: str, pct: float) -> str | None:
         """关节点动的自碰撞检查，带"逃逸"规则。
 
@@ -326,10 +352,9 @@ class BaseBackend:
         """
         if not (name.startswith("left_arm_") or name.startswith("right_arm_")):
             return None
-        target_gap = self._collision_gap_locked({name: pct})
+        current_gap, target_gap = self._path_gap_locked({name: pct})
         if target_gap >= collision.DEFAULT_MARGIN_M:
             return None
-        current_gap = self._collision_gap_locked()
         if target_gap > current_gap + 1e-4:
             self.log(f"自碰撞：允许退让动作（间隙 {current_gap * 100:.1f} → "
                      f"{target_gap * 100:.1f} cm）", "warn")
@@ -803,10 +828,15 @@ class BaseBackend:
                                     "再用关节面板把肩抬到 50%、肘放到 0%）。")}
 
             end = {short: result.target_pct[short] for short in IK_JOINTS}
-            blocked = self._collision_message_locked(
-                {self._arm_name(short): pct for short, pct in end.items()})
-            if blocked is not None:
-                return {"ok": False, "message": blocked}
+            # 用**路径**最小间隙，而不是终点：arm.move 会让 4 个关节同时插值，
+            # 中间经过的姿态可能比终点更近。
+            changes = {self._arm_name(short): pct for short, pct in end.items()}
+            _, path_gap = self._path_gap_locked(changes)
+            if path_gap < collision.DEFAULT_MARGIN_M:
+                return {"ok": False,
+                        "message": (f"自碰撞：路径最小间隙 {path_gap * 100:.1f} cm，"
+                                    f"小于安全间隙 {collision.DEFAULT_MARGIN_M * 100:.0f} cm，"
+                                    f"已拒绝")}
             self._start_arm_motion_locked(end, self._arm_duration(result.applied_norm), "move")
             self.arm_last_error = None
             return {
@@ -939,10 +969,15 @@ class BaseBackend:
                 self.log("arm.reset: home unreachable, falling back to all_mid", "warn")
                 return {"ok": True, "message": "已回中位（home 不可达，使用 all_mid）"}
             end = {short: result.target_pct[short] for short in IK_JOINTS}
-            blocked = self._collision_message_locked(
-                {self._arm_name(short): pct for short, pct in end.items()})
-            if blocked is not None:
-                return {"ok": False, "message": blocked}
+            # 用**路径**最小间隙，而不是终点：arm.move 会让 4 个关节同时插值，
+            # 中间经过的姿态可能比终点更近。
+            changes = {self._arm_name(short): pct for short, pct in end.items()}
+            _, path_gap = self._path_gap_locked(changes)
+            if path_gap < collision.DEFAULT_MARGIN_M:
+                return {"ok": False,
+                        "message": (f"自碰撞：路径最小间隙 {path_gap * 100:.1f} cm，"
+                                    f"小于安全间隙 {collision.DEFAULT_MARGIN_M * 100:.0f} cm，"
+                                    f"已拒绝")}
             self._start_arm_motion_locked(end, self._arm_duration(result.applied_norm), "reset")
             self.arm_last_error = None
             self.log("arm.reset: home pose", "info")
