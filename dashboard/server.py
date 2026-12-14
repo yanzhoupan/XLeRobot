@@ -44,9 +44,11 @@ sys.path.insert(0, str(HERE / ".pydeps"))   # fastapi/uvicorn live here
 sys.path.insert(0, str(HERE))
 
 import uvicorn  # noqa: E402
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect  # noqa: E402
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
+
+import scene as scene_mod  # noqa: E402
 
 from backend import (
     camera_inventory,
@@ -335,6 +337,18 @@ class Service:
                     raise ValueError("delta 必须是 {x,y,z}（单位：米）")
                 result = self.backend.move_delta(
                     delta.get("x", 0.0), delta.get("y", 0.0), delta.get("z", 0.0))
+            elif kind == "arm.goto":
+                frame = data.get("frame", "base")
+                if frame != "base":
+                    raise ValueError(f"仅支持 frame=base（收到 {frame!r}）")
+                target = data.get("target")
+                if not isinstance(target, dict):
+                    raise ValueError("target 必须是 {x,y,z}（单位：米）")
+                for axis in ("x", "y", "z"):
+                    if axis not in target:
+                        raise ValueError(f"target 缺少 {axis}")
+                result = self.backend.move_to_xyz(
+                    target["x"], target["y"], target["z"])
             elif kind == "arm.gripper":
                 if "width_mm" not in data:
                     raise ValueError("缺少 width_mm")
@@ -457,7 +471,7 @@ class Service:
             elif kind == "record_home":
                 out.append({"type": "record_home.result",
                             **self.backend.record_home_pose()})
-            elif kind in ("arm.move", "arm.gripper", "arm.roll",
+            elif kind in ("arm.move", "arm.goto", "arm.gripper", "arm.roll",
                           "arm.stop", "arm.reset"):
                 out.append(self._handle_arm(data, kind))
             elif kind == "base":
@@ -575,6 +589,31 @@ def create_app(service: Service) -> FastAPI:
     async def scenes():
         return {"scenes": service.backend.list_scenes(),
                 "current": service.backend.state()["arm"].get("scene")}
+
+    @app.get("/api/scenes/{name}")
+    async def scene_get(name: str):
+        try:
+            path = scene_mod.scene_path(name)
+            if not path.is_file():
+                return JSONResponse({"ok": False, "message": f"场景不存在：{name}"}, status_code=404)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            info = scene_mod.load_scene(name)
+            return JSONResponse({"ok": True, **info, "data": data})
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
+
+    @app.post("/api/scenes/{name}")
+    async def scene_put(name: str, request: Request):
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("body 必须是 JSON 对象")
+            info = scene_mod.save_scene(name, payload)
+            load_res = service.backend.load_scene(name)
+            service.broadcast_state()
+            return JSONResponse({"ok": True, "scene": info, "loaded": load_res})
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
 
     @app.get("/api/state")
     async def state():

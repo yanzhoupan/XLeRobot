@@ -115,10 +115,12 @@ def save_home_pose(joints: dict[str, float]) -> None:
     HOME_POSE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 ARM_MAX_DELTA_M = 0.10            # one command may move at most 10 cm
+ARM_MAX_GOTO_DIST_M = 0.35        # single arm.goto absolute move (slew + swept collision guarded)
 ARM_MAX_SPEED_MPS = 0.03          # end-effector speed cap, 3 cm/s
 # 关节空间的硬上限（占行程比例/秒）。与 MAX_SLEW_FRAC*CONTROL_HZ 同口径，
 # 保证不管是 trajectory 还是 slew 路径，关节都不会超过这个速度。
-ARM_MAX_JOINT_FRAC_PER_S = 0.15
+# 调试阶段默认 4%/s（约 8–10°/s），所有动作缓慢平稳。
+ARM_MAX_JOINT_FRAC_PER_S = 0.04
 # 夹爪的 pct→行程比和臂关节不同。压到 1.5%/s 时张合要半分钟，明显过慢；
 # 5%/s（45% 行程约 9 秒）是"能看清、但不拖沓"的位置。力矩上限加上之后，
 # 速度已经不再是主要风险来源。
@@ -649,6 +651,7 @@ class BaseBackend:
                 if joint is not None:
                     joint.target = joint.raw
                     joint.goal = joint.raw
+                    joint.goal_f = float(joint.raw)
         self.arm_busy = False
         self.arm_motion = None
         self.arm_action = None
@@ -881,6 +884,84 @@ class BaseBackend:
                 "message": result.message,
             }
 
+    def move_to_xyz(self, x: float, y: float, z: float) -> dict[str, Any]:
+        """Move the active arm end-effector to an absolute base-frame point (metres)."""
+        with self.lock:
+            ready = self._arm_ready_locked()
+            if ready is not None:
+                return {"ok": False, "message": ready}
+            if self.arm_busy:
+                return {"ok": False, "message": "手臂正在执行动作，请稍候（或发送 arm.stop）"}
+            safety = self._arm_safety_error_locked()
+            if safety is not None:
+                return {"ok": False, "message": safety}
+            try:
+                goal = (float(x), float(y), float(z))
+            except (TypeError, ValueError):
+                return {"ok": False, "message": "目标坐标必须是数字"}
+            if not all(math.isfinite(v) for v in goal):
+                return {"ok": False, "message": "目标坐标必须是有限数字"}
+
+            if self.table_height_m is not None:
+                floor = self.table_height_m + self.table_clearance_m
+                if goal[2] < floor:
+                    return {"ok": False,
+                            "message": (f"会低于桌面：目标 z={goal[2] * 100:.1f} cm "
+                                        f"< 下限 {floor * 100:.1f} cm（桌面 "
+                                        f"{self.table_height_m * 100:.1f} + 余量 "
+                                        f"{self.table_clearance_m * 100:.0f} cm），已拒绝")}
+
+            current = self._arm_pcts_locked()
+            pose = forward_kinematics(current, self.gripper_max_mm, side=self.arm_side)
+            delta = (goal[0] - pose.x, goal[1] - pose.y, goal[2] - pose.z)
+            distance = math.sqrt(sum(v * v for v in delta))
+            if distance <= 1e-4:
+                return {
+                    "ok": True,
+                    "applied": {"x": 0.0, "y": 0.0, "z": 0.0},
+                    "target": {"x": round(goal[0], 4), "y": round(goal[1], 4), "z": round(goal[2], 4)},
+                    "actual": {"x": round(pose.x, 4), "y": round(pose.y, 4), "z": round(pose.z, 4)},
+                    "reachable": True,
+                    "ee_err_m": round(distance, 4),
+                    "message": "已在目标位置",
+                }
+            if distance > ARM_MAX_GOTO_DIST_M + 1e-9:
+                return {"ok": False,
+                        "message": f"单次绝对移动不能超过 {ARM_MAX_GOTO_DIST_M * 100:.0f} cm（请求 {distance * 100:.1f} cm）"}
+
+            result = inverse_kinematics(current, delta, side=self.arm_side)
+            ee_err = math.dist(result.actual_ee, goal)
+            if ee_err > 0.025:
+                return {"ok": False,
+                        "reachable": False,
+                        "ee_err_m": round(ee_err, 4),
+                        "actual": {"x": round(result.actual_ee[0], 4),
+                                   "y": round(result.actual_ee[1], 4),
+                                   "z": round(result.actual_ee[2], 4)},
+                        "message": f"目标点不可达：最近可达点偏差 {ee_err * 100:.1f} cm（已拒绝）"}
+
+            end = {short: result.target_pct[short] for short in IK_JOINTS}
+            changes = {self._arm_name(short): pct for short, pct in end.items()}
+            blocked = self._path_check_locked(changes)
+            if blocked is not None:
+                return {"ok": False, "message": blocked}
+
+            self._start_arm_motion_locked(end, self._arm_duration(result.applied_norm), "goto")
+            self.arm_last_error = None
+            return {
+                "ok": True,
+                "applied": {"x": round(result.applied[0], 4),
+                            "y": round(result.applied[1], 4),
+                            "z": round(result.applied[2], 4)},
+                "target": {"x": round(goal[0], 4), "y": round(goal[1], 4), "z": round(goal[2], 4)},
+                "actual": {"x": round(result.actual_ee[0], 4),
+                           "y": round(result.actual_ee[1], 4),
+                           "z": round(result.actual_ee[2], 4)},
+                "reachable": result.reachable,
+                "ee_err_m": round(ee_err, 4),
+                "message": result.message,
+            }
+
     def set_gripper_width_mm(self, width_mm: float) -> dict[str, Any]:
         """Command a gripper opening width in millimetres (0..max)."""
         with self.lock:
@@ -985,8 +1066,9 @@ class BaseBackend:
                 return {"ok": False, "message": safety}
 
             current = self._arm_pcts_locked()
-            pose = forward_kinematics(current, self.gripper_max_mm)
-            delta = (ARM_HOME_EE[0] - pose.x, ARM_HOME_EE[1] - pose.y,
+            pose = forward_kinematics(current, self.gripper_max_mm, side=self.arm_side)
+            home_y = -ARM_HOME_EE[1] if self.arm_side == "right" else ARM_HOME_EE[1]
+            delta = (ARM_HOME_EE[0] - pose.x, home_y - pose.y,
                      ARM_HOME_EE[2] - pose.z)
             result = inverse_kinematics(current, delta, side=self.arm_side)
             if not result.reachable:
@@ -1152,6 +1234,7 @@ class BaseBackend:
         for joint in self.joints.values():
             joint.target = joint.raw
             joint.goal = joint.raw
+            joint.goal_f = float(joint.raw)
 
     def _apply_slew(self) -> dict[str, dict[str, int]]:
         """Advance the goal toward target and return per-bus write dicts."""
@@ -1513,6 +1596,10 @@ class RealBackend(BaseBackend):
     def _tick_locked(self) -> None:
         if self.robot is None or not self.connected:
             return
+        if not self.torque:
+            # 松力矩期间持续把目标/浮点累加器钉在当前真实位置，避免上力矩瞬间回弹跳动
+            self._set_all_targets_to_raw()
+            return
         # joints: slew-limited goal tracking
         for bus_key, goals in self._apply_slew().items():
             try:
@@ -1526,8 +1613,6 @@ class RealBackend(BaseBackend):
                 joint = self.joints.get(name)
                 if joint is not None:
                     joint.sent = raw
-        if not self.torque:
-            return
         # base: body velocities -> raw wheel speeds
         try:
             raw = self.robot._body_to_wheel_raw(*self.base_cmd)
@@ -1591,6 +1676,22 @@ class RealBackend(BaseBackend):
             if self.robot is None:
                 return
             bus1, bus2 = self._bus_motors()
+            # 上力矩前必须先读回当前位置、把 Goal_Position 与力矩上限写到当前姿态，
+            # 否则 Feetech 舵机使能瞬间会以全速猛冲向松力矩前的旧 Goal_Position。
+            self._refresh_locked()
+            self._set_all_targets_to_raw()
+            self._last_goal_written.clear()
+            for bus_key, names in (("bus1", bus1), ("bus2", bus2)):
+                cur = {n: int(self.joints[n].raw) for n in names if n in self.joints}
+                if cur:
+                    try:
+                        self._write_goal(bus_key, cur)
+                        for n, r in cur.items():
+                            self.joints[n].sent = r
+                    except Exception as exc:
+                        self.log(f"上力矩前同步目标位置失败({bus_key}): {exc}", "warn")
+            # SRAM 寄存器，掉电恢复默认，每次使能前先写限力矩
+            self._apply_torque_limits_locked()
             failed = (self._torque_write_per_motor(self.robot.bus1, bus1, True)
                       + self._torque_write_per_motor(self.robot.bus2, bus2, True))
             self.torque_warn = failed
@@ -1603,8 +1704,6 @@ class RealBackend(BaseBackend):
                 self.log("力矩已全部上电，保持当前姿态")
             self.torque = True
             self.estop = False
-            # SRAM 寄存器，掉电恢复默认，每次使能都要重写
-            self._apply_torque_limits_locked()
 
     def state(self) -> dict[str, Any]:
         state = super().state()
@@ -1706,6 +1805,7 @@ class DemoBackend(BaseBackend):
             # is both.  Keeping goal in sync lets the arm watchdog use the same
             # "at target" test as the real backend.
             joint.goal = joint.raw
+            joint.goal_f = float(joint.raw)
         self.base_feedback = {
             "x": round(self.base_cmd[0], 3),
             "y": round(self.base_cmd[1], 3),
