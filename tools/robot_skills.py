@@ -64,6 +64,35 @@ WORK_POSE_JOINTS = {
     "wrist_flex": 70.0,
 }
 
+# Verified drop poses above the front white basket (clear of water bottle on right
+# and basket rim on left; gripper sits ~11 cm above the basket opening).
+BASKET_DROP_POSES: dict[tuple[str, str], dict[str, float]] = {
+    ("left", "left"): {
+        "shoulder_pan": 55.0,
+        "shoulder_lift": 22.0,
+        "elbow_flex": 86.0,
+        "wrist_flex": 88.0,
+    },
+    ("left", "center"): {
+        "shoulder_pan": 62.0,
+        "shoulder_lift": 24.0,
+        "elbow_flex": 82.0,
+        "wrist_flex": 88.0,
+    },
+    ("right", "right"): {
+        "shoulder_pan": 45.0,
+        "shoulder_lift": 22.0,
+        "elbow_flex": 86.0,
+        "wrist_flex": 88.0,
+    },
+}
+
+# Default staged joint speeds (fraction of calibrated travel per second)
+DEFAULT_TRANSIT_SPEED = 0.16   # 16%/s smooth empty/carry transit (min-jerk)
+DEFAULT_APPROACH_SPEED = 0.07  # 7%/s slow tabletop approach & descent
+DEFAULT_LIFT_SPEED = 0.12      # 12%/s steady object lift
+DEFAULT_GRIPPER_SPEED = 0.42   # 42%/s gripper open/close (hardware Torque_Limit=30%)
+
 MAX_BASE_SPEED_MPS = 0.15
 MAX_BASE_ROT_DEG_S = 30.0
 MAX_BASE_DURATION_S = 2.0
@@ -285,10 +314,11 @@ def apply_homography(H: list[list[float]], u: float, v: float) -> tuple[float, f
 
 
 # ---------------------------------------------------------------------------
-# Exact URDF FK / 4-DOF DLS IK (verified to 0.85 cm across tabletop points)
+# Exact URDF FK / 5-DOF DLS IK (verified to 0.85 cm across tabletop points)
 # ---------------------------------------------------------------------------
 _URDF_CACHE: dict[str, dict[str, Any]] | None = None
-_GRIPPER_TIP_LOCAL = (0.0, -0.095, 0.0)  # Fixed_Jaw -> closed yellow tip (m)
+_GRIPPER_TIP_LOCAL = (0.0, -0.095, 0.0)     # Fixed_Jaw -> closed yellow tip (m)
+_MOVING_JAW_TIP_LOCAL = (0.0, -0.080, 0.0)  # Moving_Jaw -> moving finger tip (m)
 
 
 def _mat4_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
@@ -363,8 +393,8 @@ _ARM_CHAINS = {
 _URDF_IK_KEYS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex")
 
 
-def urdf_tip_fk(pcts: dict[str, float], side: str = "left") -> tuple[float, float, float]:
-    """Exact gripper-tip (x, y, z) in base frame (+x fwd, +y left, +z up)."""
+def _urdf_fixed_jaw_tf(pcts: dict[str, float], side: str = "left") -> list[list[float]]:
+    """4x4 transform from URDF chassis frame to Fixed_Jaw frame."""
     joints = _load_urdf_joints()
     T = [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
     for jname, key, deg_off, inv in _ARM_CHAINS[side]:
@@ -377,7 +407,11 @@ def urdf_tip_fk(pcts: dict[str, float], side: str = "left") -> tuple[float, floa
                 a = (j["lo"] + j["hi"]) - a
             a += math.radians(deg_off)
             T = _mat4_mul(T, _rot4_axis(j["axis"], a))
-    lx, ly, lz = _GRIPPER_TIP_LOCAL
+    return T
+
+
+def _tf_point_to_base(T: list[list[float]], local: tuple[float, float, float]) -> tuple[float, float, float]:
+    lx, ly, lz = local
     ux = T[0][0] * lx + T[0][1] * ly + T[0][2] * lz + T[0][3]
     uy = T[1][0] * lx + T[1][1] * ly + T[1][2] * lz + T[1][3]
     uz = T[2][0] * lx + T[2][1] * ly + T[2][2] * lz + T[2][3]
@@ -385,14 +419,64 @@ def urdf_tip_fk(pcts: dict[str, float], side: str = "left") -> tuple[float, floa
     return (-ux, -uy, uz)
 
 
+def urdf_tip_pose(pcts: dict[str, float], side: str = "left") -> dict[str, Any]:
+    """Exact URDF Fixed_Jaw tip, Moving_Jaw tip, jaw axis, and downward pitch."""
+    T = _urdf_fixed_jaw_tf(pcts, side=side)
+    fixed_tip = _tf_point_to_base(T, _GRIPPER_TIP_LOCAL)
+    # Local (0, -1, 0) in Fixed_Jaw points toward the tip; in base frame (-ux, -uy, +uz)
+    # this equals (+T[0][1], +T[1][1], -T[2][1]).
+    jaw_dir = (T[0][1], T[1][1], -T[2][1])
+    sx = 0.1206
+    sy = 0.1952 if side == "left" else -0.1952
+    rx, ry = fixed_tip[0] - sx, fixed_tip[1] - sy
+    rn = math.hypot(rx, ry) or 1.0
+    jaw_rad = jaw_dir[0] * (rx / rn) + jaw_dir[1] * (ry / rn)
+    pitch_deg = math.degrees(math.atan2(jaw_dir[2], jaw_rad))
+
+    # Moving jaw tip (optional if gripper pct is provided)
+    joints = _load_urdf_joints()
+    jaw_name = "Jaw_L" if side == "left" else "Jaw_R"
+    jj = joints[jaw_name]
+    g_pct = max(0.0, min(100.0, float(pcts.get("gripper", 0.0))))
+    ga = jj["lo"] + (g_pct / 100.0) * (jj["hi"] - jj["lo"])
+    Tm = _mat4_mul(_mat4_mul(T, _tf4(jj["xyz"], jj["rpy"])), _rot4_axis(jj["axis"], ga))
+    moving_tip = _tf_point_to_base(Tm, _MOVING_JAW_TIP_LOCAL)
+    mid_tip = tuple(0.5 * (a + b) for a, b in zip(fixed_tip, moving_tip))
+
+    return {
+        "tip_xyz": fixed_tip,
+        "moving_tip_xyz": moving_tip,
+        "mid_xyz": mid_tip,
+        "jaw_dir": jaw_dir,
+        "pitch_deg": pitch_deg,
+    }
+
+
+def urdf_tip_fk(pcts: dict[str, float], side: str = "left") -> tuple[float, float, float]:
+    """Exact gripper-tip (x, y, z) in base frame (+x fwd, +y left, +z up)."""
+    T = _urdf_fixed_jaw_tf(pcts, side=side)
+    return _tf_point_to_base(T, _GRIPPER_TIP_LOCAL)
+
+
 def urdf_tip_ik(
     target_xyz: tuple[float, float, float],
     seed_pcts: dict[str, float],
     *,
     side: str = "left",
+    pitch_deg: float | None = None,
+    wrist_roll_deg: float | None = None,
+    pitch_weight: float = 0.08,
     tol_m: float = 0.005,
 ) -> dict[str, Any]:
-    """4-DOF multi-seed damped least-squares IK on exact URDF chain (pure stdlib)."""
+    """5-DOF multi-seed damped least-squares IK on exact URDF chain (pure stdlib).
+
+    Solves 3D tip position ``(x, y, z)`` plus optional gripper pitch angle
+    ``pitch_deg`` (0° = horizontal forward, -90° = straight vertical down) and
+    optional ``wrist_roll_deg`` (0° = level 50%).  When ``pitch_deg`` is
+    requested, solves the 4x4 system ``[x, y, z, pitch]`` across the 4 planar +
+    pan joints, automatically falling back to softer pitch weighting if the
+    exact pitch hits a joint limit near the workspace boundary.
+    """
     tx, ty, tz = float(target_xyz[0]), float(target_xyz[1]), float(target_xyz[2])
     base_seed = {
         "shoulder_pan": float(seed_pcts.get("shoulder_pan", 50.0)),
@@ -401,72 +485,158 @@ def urdf_tip_ik(
         "wrist_flex": float(seed_pcts.get("wrist_flex", 50.0)),
         "wrist_roll": float(seed_pcts.get("wrist_roll", 50.0)),
     }
+    if wrist_roll_deg is not None:
+        base_seed["wrist_roll"] = max(2.0, min(98.0, 50.0 + float(wrist_roll_deg) / 360.0 * 100.0))
+
     # Aim pan seed directly toward target XY from shoulder pivot
     sy = 0.1952 if side == "left" else -0.1952
     sx = 0.1206
-    pan_rad = math.atan2(ty - sy, max(0.01, tx - sx))
-    # pan increases clockwise from above (negative base yaw)
+    rx_t, ry_t = tx - sx, ty - sy
+    rn_t = math.hypot(rx_t, ry_t) or 1.0
+    ux_rad, uy_rad = rx_t / rn_t, ry_t / rn_t
+    pan_rad = math.atan2(ry_t, max(0.01, rx_t))
     pan_guess = max(5.0, min(95.0, 50.0 - math.degrees(pan_rad) / 236.0 * 100.0))
 
-    seeds = [
-        dict(base_seed),
-        {**base_seed, "shoulder_pan": pan_guess, "shoulder_lift": 70.0, "elbow_flex": 40.0, "wrist_flex": 65.0},
-        {**base_seed, "shoulder_pan": pan_guess, "shoulder_lift": 55.0, "elbow_flex": 65.0, "wrist_flex": 55.0},
-        {**base_seed, "shoulder_pan": pan_guess, "shoulder_lift": 85.0, "elbow_flex": 20.0, "wrist_flex": 70.0},
-        {**base_seed, "shoulder_pan": pan_guess, "shoulder_lift": 45.0, "elbow_flex": 50.0, "wrist_flex": 75.0},
-    ]
+    def _eval(q: dict[str, float]) -> tuple[float, float, float, float]:
+        T = _urdf_fixed_jaw_tf(q, side=side)
+        px, py, pz = _tf_point_to_base(T, _GRIPPER_TIP_LOCAL)
+        # Pitch in target sagittal plane: smooth and singularity-free through -90°
+        jaw_rad = T[0][1] * ux_rad + T[1][1] * uy_rad
+        jaw_z = -T[2][1]
+        prad = math.atan2(jaw_z, jaw_rad)
+        return px, py, pz, prad
 
-    best_err = float("inf")
-    best_q: dict[str, float] = dict(base_seed)
-    best_xyz = urdf_tip_fk(base_seed, side=side)
+    seeds = [dict(base_seed)]
+    if pitch_deg is not None and pitch_deg <= -45.0:
+        # Top-down grasp seeds (elbow-up, wrist flexed downward)
+        seeds.extend([
+            {**base_seed, "shoulder_pan": pan_guess, "shoulder_lift": 50.0, "elbow_flex": 60.0, "wrist_flex": 90.0},
+            {**base_seed, "shoulder_pan": pan_guess, "shoulder_lift": 65.0, "elbow_flex": 45.0, "wrist_flex": 88.0},
+            {**base_seed, "shoulder_pan": pan_guess, "shoulder_lift": 35.0, "elbow_flex": 78.0, "wrist_flex": 92.0},
+            {**base_seed, "shoulder_pan": pan_guess, "shoulder_lift": 80.0, "elbow_flex": 25.0, "wrist_flex": 85.0},
+        ])
+    else:
+        seeds.extend([
+            {**base_seed, "shoulder_pan": pan_guess, "shoulder_lift": 70.0, "elbow_flex": 40.0, "wrist_flex": 65.0},
+            {**base_seed, "shoulder_pan": pan_guess, "shoulder_lift": 55.0, "elbow_flex": 65.0, "wrist_flex": 55.0},
+            {**base_seed, "shoulder_pan": pan_guess, "shoulder_lift": 85.0, "elbow_flex": 20.0, "wrist_flex": 70.0},
+            {**base_seed, "shoulder_pan": pan_guess, "shoulder_lift": 45.0, "elbow_flex": 50.0, "wrist_flex": 75.0},
+        ])
+
+    target_pitch_rad = math.radians(float(pitch_deg)) if pitch_deg is not None else None
     eps = 0.25  # finite-diff step in pct
 
-    for seed in seeds:
-        q = dict(seed)
-        lam = 1e-3
-        for _ in range(45):
-            px, py, pz = urdf_tip_fk(q, side=side)
-            ex, ey, ez = tx - px, ty - py, tz - pz
-            err = math.sqrt(ex * ex + ey * ey + ez * ez)
-            if err < best_err:
-                best_err = err
-                best_q = dict(q)
-                best_xyz = (px, py, pz)
-            if err < tol_m * 0.5:
-                break
-            # 3x4 Jacobian d(xyz)/d(pct)
-            J = [[0.0] * 4 for _ in range(3)]
-            for c, k in enumerate(_URDF_IK_KEYS):
-                old = q[k]
-                step = eps if old + eps <= 100.0 else -eps
-                q[k] = old + step
-                nx, ny, nz = urdf_tip_fk(q, side=side)
-                q[k] = old
-                J[0][c] = (nx - px) / step
-                J[1][c] = (ny - py) / step
-                J[2][c] = (nz - pz) / step
-            # (J J^T + lam I) y = e, dq = J^T y
-            jjt = [[sum(J[r][c] * J[k][c] for c in range(4)) + (lam if r == k else 0.0) for k in range(3)] for r in range(3)]
-            try:
-                y = _solve_linear(jjt, [ex, ey, ez])
-            except ValueError:
-                lam *= 10.0
-                continue
-            dq = [sum(J[r][c] * y[r] for r in range(3)) for c in range(4)]
-            max_step = max(abs(d) for d in dq)
-            if max_step > 8.0:
-                scale = 8.0 / max_step
-                dq = [d * scale for d in dq]
-            for c, k in enumerate(_URDF_IK_KEYS):
-                q[k] = max(2.0, min(98.0, q[k] + dq[c]))
-        if best_err <= tol_m:
-            break
+    def _run_dls(pw: float) -> tuple[float, float, dict[str, float], tuple[float, float, float], float]:
+        use_pitch = target_pitch_rad is not None and pw > 0.0
+        nrows = 4 if use_pitch else 3
+        best_cost = float("inf")
+        best_pos_err = float("inf")
+        best_pitch_err = 0.0
+        best_q = dict(base_seed)
+        px0, py0, pz0, pr0 = _eval(base_seed)
+        best_xyz = (px0, py0, pz0)
+        best_pitch = pr0
 
+        for seed in seeds:
+            q = dict(seed)
+            # J entries are in m/pct (~2e-3), so J*J^T diagonal is ~1e-5.
+            # Using lam=1e-6 gives fast Newton convergence without over-damping.
+            lam = 1e-6
+            for _ in range(45):
+                px, py, pz, prad = _eval(q)
+                ex, ey, ez = tx - px, ty - py, tz - pz
+                pos_err = math.sqrt(ex * ex + ey * ey + ez * ez)
+                if use_pitch:
+                    ep = math.atan2(math.sin(target_pitch_rad - prad),
+                                    math.cos(target_pitch_rad - prad))
+                    cost = math.sqrt(pos_err * pos_err + (pw * ep) ** 2)
+                else:
+                    ep = 0.0
+                    cost = pos_err
+                if cost < best_cost:
+                    best_cost = cost
+                    best_pos_err = pos_err
+                    best_pitch_err = abs(ep)
+                    best_q = dict(q)
+                    best_xyz = (px, py, pz)
+                    best_pitch = prad
+                if pos_err < tol_m * 0.4 and (not use_pitch or abs(ep) < math.radians(1.0)):
+                    break
+
+                J = [[0.0] * 4 for _ in range(nrows)]
+                for c, k in enumerate(_URDF_IK_KEYS):
+                    old = q[k]
+                    step = eps if old + eps <= 100.0 else -eps
+                    q[k] = old + step
+                    nx, ny, nz, npr = _eval(q)
+                    q[k] = old
+                    J[0][c] = (nx - px) / step
+                    J[1][c] = (ny - py) / step
+                    J[2][c] = (nz - pz) / step
+                    if use_pitch:
+                        dp = math.atan2(math.sin(npr - prad), math.cos(npr - prad))
+                        J[3][c] = pw * dp / step
+                rhs = [ex, ey, ez, pw * ep] if use_pitch else [ex, ey, ez]
+                jjt = [
+                    [sum(J[r][c] * J[k][c] for c in range(4)) + (lam if r == k else 0.0)
+                     for k in range(nrows)]
+                    for r in range(nrows)
+                ]
+                try:
+                    y = _solve_linear(jjt, rhs)
+                except ValueError:
+                    lam = min(1e-2, lam * 10.0)
+                    continue
+                dq = [sum(J[r][c] * y[r] for r in range(nrows)) for c in range(4)]
+                max_step = max(abs(d) for d in dq)
+                if max_step > 12.0:
+                    scale = 12.0 / max_step
+                    dq = [d * scale for d in dq]
+                q_try = {
+                    **q,
+                    **{k: max(2.0, min(98.0, q[k] + dq[c])) for c, k in enumerate(_URDF_IK_KEYS)},
+                }
+                nx, ny, nz, npr = _eval(q_try)
+                n_pos = math.sqrt((tx - nx) ** 2 + (ty - ny) ** 2 + (tz - nz) ** 2)
+                if use_pitch:
+                    n_ep = math.atan2(math.sin(target_pitch_rad - npr),
+                                      math.cos(target_pitch_rad - npr))
+                    n_cost = math.sqrt(n_pos * n_pos + (pw * n_ep) ** 2)
+                else:
+                    n_cost = n_pos
+                if n_cost < cost:
+                    q = q_try
+                    lam = max(1e-7, lam * 0.5)
+                else:
+                    lam = min(1e-2, lam * 5.0)
+            if best_pos_err <= tol_m and (not use_pitch or best_pitch_err <= math.radians(2.0)):
+                break
+        return best_pos_err, best_pitch_err, best_q, best_xyz, best_pitch
+
+    pos_err, pitch_err_rad, best_q, best_xyz, best_pitch_rad = _run_dls(
+        pitch_weight if target_pitch_rad is not None else 0.0
+    )
+    # Hierarchical fallback: if requested pitch is mechanically unreachable at the
+    # outer reach edge, relax pitch weight so 3D tip position still hits <5 mm
+    # while preserving the steepest achievable downward pitch.
+    if target_pitch_rad is not None and pos_err > 0.008:
+        for relaxed_pw in (pitch_weight * 0.2, 0.005):
+            p2, pe2, q2, xyz2, pr2 = _run_dls(relaxed_pw)
+            if p2 < pos_err:
+                pos_err, pitch_err_rad, best_q, best_xyz, best_pitch_rad = p2, pe2, q2, xyz2, pr2
+            if pos_err <= 0.006:
+                break
+
+    target_out = {k: round(best_q[k], 2) for k in _URDF_IK_KEYS}
+    if wrist_roll_deg is not None:
+        target_out["wrist_roll"] = round(best_q["wrist_roll"], 2)
     return {
-        "ok": best_err <= 0.015,
-        "target_pct": {k: round(best_q[k], 2) for k in _URDF_IK_KEYS},
+        "ok": pos_err <= 0.015,
+        "target_pct": target_out,
         "actual_xyz": [round(v, 4) for v in best_xyz],
-        "ee_err_m": round(best_err, 4),
+        "actual_pitch_deg": round(math.degrees(best_pitch_rad), 1),
+        "pitch_err_deg": round(math.degrees(pitch_err_rad), 1) if target_pitch_rad is not None else 0.0,
+        "ee_err_m": round(pos_err, 4),
     }
 
 
@@ -520,6 +690,20 @@ class RobotSkills:
         parsed = urllib.parse.urlparse(self.base_url)
         ws_scheme = "wss" if parsed.scheme == "https" else "ws"
         self.ws_url = f"{ws_scheme}://{parsed.netloc}/ws"
+        self._ws: _SimpleWS | None = None
+
+    def close(self) -> None:
+        if self._ws is not None:
+            self._ws.close()
+            self._ws = None
+
+    def _get_ws(self, timeout: float | None = None) -> _SimpleWS:
+        if self._ws is None:
+            ws = _SimpleWS(self.ws_url, timeout=timeout or self.timeout)
+            # Consume initial hello once per persistent connection
+            ws.recv_json(timeout=timeout or self.timeout)
+            self._ws = ws
+        return self._ws
 
     # -- HTTP helpers --------------------------------------------------------
     def _http_get_json(self, path: str) -> dict[str, Any]:
@@ -558,24 +742,28 @@ class RobotSkills:
         cmd_id: str | None = None,
         timeout: float = 10.0,
     ) -> dict[str, Any]:
-        ws = _SimpleWS(self.ws_url, timeout=timeout)
-        try:
-            # Consume initial hello
-            ws.recv_json(timeout=timeout)
-            ws.send_json(payload)
-            if expect_type is None:
-                return {"ok": True, "sent": payload.get("type")}
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                msg = ws.recv_json(timeout=max(0.2, deadline - time.monotonic()))
-                mtype = msg.get("type")
-                if mtype == "error":
-                    return {"ok": False, "message": msg.get("message", "ws error")}
-                if mtype == expect_type and (cmd_id is None or msg.get("id") == cmd_id):
-                    return msg
-            return {"ok": False, "message": f"等待 {expect_type} 超时"}
-        finally:
-            ws.close()
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                ws = self._get_ws(timeout=timeout)
+                ws.send_json(payload)
+                if expect_type is None:
+                    return {"ok": True, "sent": payload.get("type")}
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    msg = ws.recv_json(timeout=max(0.2, deadline - time.monotonic()))
+                    mtype = msg.get("type")
+                    if mtype == "error":
+                        return {"ok": False, "message": msg.get("message", "ws error")}
+                    if mtype == expect_type and (cmd_id is None or msg.get("id") == cmd_id):
+                        return msg
+                return {"ok": False, "message": f"等待 {expect_type} 超时"}
+            except Exception as exc:
+                last_exc = exc
+                self.close()
+                if attempt == 1:
+                    raise
+        raise last_exc or ConnectionError("WebSocket command failed")
 
     def _wait_arm_idle(self, timeout: float = 25.0) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
@@ -592,7 +780,7 @@ class RobotSkills:
                 }
             if not arm.get("busy"):
                 return {"ok": True, "ee": arm.get("ee"), "arm": arm}
-            time.sleep(0.12)
+            time.sleep(0.08)
         return {"ok": False, "message": "等待手臂到位超时", "ee": (last.get("arm") or {}).get("ee")}
 
     def _wait_joints_settled(
@@ -689,20 +877,100 @@ class RobotSkills:
         return self._ws_command({"type": "set_speed", "frac": float(frac)})
 
     # -- Arm & head motion skills --------------------------------------------
-    def home(self, *, wait: bool = True) -> dict[str, Any]:
+    def move_arm_joints(
+        self,
+        targets: dict[str, float],
+        *,
+        side: str = "left",
+        speed_frac: float | None = None,
+        wait: bool = True,
+    ) -> dict[str, Any]:
+        """Synchronized minimum-jerk arm trajectory via System 0 ``arm.joints``.
+
+        All specified joints start and finish together with zero start/end
+        velocity and acceleration.  Optional ``speed_frac`` overrides the peak
+        rate for this move only (e.g. 0.13 transit, 0.05 contact).
+        """
+        cid = f"jt-{secrets.token_hex(3)}"
+        payload: dict[str, Any] = {
+            "type": "arm.joints",
+            "id": cid,
+            "side": side,
+            "targets": {str(k): float(v) for k, v in targets.items()},
+        }
+        if speed_frac is not None:
+            payload["speed_frac"] = float(speed_frac)
+        res = self._ws_command(payload, expect_type="arm.result", cmd_id=cid)
+        if not res.get("ok") or not wait:
+            return res
+        est = float(res.get("duration_s") or 10.0)
+        idle = self._wait_arm_idle(timeout=max(25.0, est + 10.0))
+        res["final_ee"] = idle.get("ee")
+        if not idle.get("ok"):
+            res["ok"] = False
+            res["message"] = idle.get("message", res.get("message"))
+        return res
+
+    def home(self, *, side: str = "left", speed_frac: float | None = DEFAULT_TRANSIT_SPEED,
+             wait: bool = True) -> dict[str, Any]:
+        """Return to calibrated home_pose.json.
+
+        When ``speed_frac`` is set, first smoothly folds the active arm via
+        System 0 minimum-jerk ``arm.joints`` (~4 s) and then invokes ``home``
+        to ensure all 14 joints settle on the exact calibrated home pose.
+        """
+        if speed_frac is not None:
+            home_file = REPO / "calibration" / "home_pose.json"
+            if home_file.is_file():
+                try:
+                    home_joints = json.loads(home_file.read_text(encoding="utf-8")).get("joints") or {}
+                    prefix = f"{side}_arm_"
+                    arm_home = {
+                        k[len(prefix):]: float(v)
+                        for k, v in home_joints.items()
+                        if k.startswith(prefix)
+                    }
+                    if arm_home:
+                        fold = self.move_arm_joints(
+                            arm_home, side=side, speed_frac=speed_frac, wait=True
+                        )
+                        if not fold.get("ok"):
+                            return fold
+                        # If all remaining joints are already at home, skip extra slow wait
+                        st_chk = self.get_state()
+                        by_name = {j["name"]: j["pct"] for j in st_chk.get("joints") or []}
+                        if all(abs(by_name.get(k, v) - float(v)) <= 3.0 for k, v in home_joints.items()):
+                            return {"ok": True, "fast_home": True, "duration_s": fold.get("duration_s")}
+                except Exception:
+                    pass
         res = self._ws_command({"type": "home"}, expect_type="home.result")
         if not res.get("ok") or not wait:
             return res
         # Wait until joints converge near target_pct
-        time.sleep(0.3)
+        time.sleep(0.25)
         st = self.get_state()
         targets = {j["name"]: j["target_pct"] for j in st.get("joints") or []}
         settled = self._wait_joints_settled(targets, tol_pct=2.5, timeout=35.0)
         return {"ok": settled["ok"], "home": res, "settled": settled}
 
-    def set_joints_pct(self, targets: dict[str, float], *, wait: bool = True) -> dict[str, Any]:
-        """Smoothly move specified joints (full names) to target pcts via Pi 30Hz slew controller."""
+    def set_joints_pct(
+        self,
+        targets: dict[str, float],
+        *,
+        speed_frac: float | None = None,
+        wait: bool = True,
+    ) -> dict[str, Any]:
+        """Smoothly move specified joints (full names) to target pcts.
+
+        If all joints belong to one arm (left_arm_* or right_arm_*), routes
+        through System 0 minimum-jerk ``arm.joints`` for synchronized arrival
+        and optional staged ``speed_frac``.
+        """
         clean = {str(k): max(0.0, min(100.0, float(v))) for k, v in targets.items()}
+        if clean and all(k.startswith("left_arm_") for k in clean):
+            return self.move_arm_joints(clean, side="left", speed_frac=speed_frac, wait=wait)
+        if clean and all(k.startswith("right_arm_") for k in clean):
+            return self.move_arm_joints(clean, side="right", speed_frac=speed_frac, wait=wait)
         ws = _SimpleWS(self.ws_url, timeout=self.timeout)
         try:
             ws.recv_json(timeout=self.timeout)
@@ -715,20 +983,18 @@ class RobotSkills:
         settled = self._wait_joints_settled(clean, tol_pct=2.5, timeout=35.0)
         return {"ok": settled["ok"], "targets": clean, "settled": settled}
 
-    def work_pose(self, side: str = "left", *, wait: bool = True) -> dict[str, Any]:
-        targets = {f"{side}_arm_{k}": v for k, v in WORK_POSE_JOINTS.items()}
-        ws = _SimpleWS(self.ws_url, timeout=self.timeout)
-        try:
-            ws.recv_json(timeout=self.timeout)
-            for name, pct in targets.items():
-                ws.send_json({"type": "joint", "name": name, "pct": pct})
-        finally:
-            ws.close()
-        if not wait:
-            return {"ok": True, "side": side, "targets": targets}
-        settled = self._wait_joints_settled(targets, tol_pct=2.5, timeout=15.0)
+    def work_pose(
+        self,
+        side: str = "left",
+        *,
+        speed_frac: float | None = DEFAULT_TRANSIT_SPEED,
+        wait: bool = True,
+    ) -> dict[str, Any]:
+        res = self.move_arm_joints(dict(WORK_POSE_JOINTS), side=side, speed_frac=speed_frac, wait=wait)
         st = self.get_state()
-        return {"ok": settled["ok"], "side": side, "ee": (st.get("arm") or {}).get("ee"), "settled": settled}
+        res["side"] = side
+        res["ee"] = (st.get("arm") or {}).get("ee")
+        return res
 
     def set_head(self, pan_pct: float | None = None, tilt_pct: float | None = None, *, wait: bool = True) -> dict[str, Any]:
         targets: dict[str, float] = {}
@@ -773,10 +1039,27 @@ class RobotSkills:
             res["message"] = idle.get("message", res.get("message"))
         return res
 
+    def _arm_pcts_from_state(self, st: dict[str, Any], side: str = "left") -> dict[str, float]:
+        prefix = f"{side}_arm_"
+        return {
+            j["name"][len(prefix):]: float(j["pct"])
+            for j in st.get("joints") or []
+            if j["name"].startswith(prefix)
+        }
+
     def goto_xyz(
-        self, x: float, y: float, z: float, *, side: str = "left", wait: bool = True
+        self,
+        x: float,
+        y: float,
+        z: float,
+        *,
+        side: str = "left",
+        pitch_deg: float | None = None,
+        wrist_roll_deg: float | None = None,
+        speed_frac: float | None = None,
+        wait: bool = True,
     ) -> dict[str, Any]:
-        """Move gripper tip to exact URDF base-frame (x, y, z) using Pi safe joint controller."""
+        """Move gripper tip to exact URDF base-frame (x, y, z[, pitch]) via System 0."""
         st = self.get_state()
         if not st.get("connected") or not st.get("torque") or st.get("estop"):
             return {
@@ -786,22 +1069,26 @@ class RobotSkills:
         arm = st.get("arm") or {}
         z_table = arm.get("table_height_m")
         clearance = arm.get("table_clearance_m", 0.02)
-        if z_table is not None and float(z) < float(z_table) + float(clearance) - 1e-4:
+        # Allow closer vertical grasp descent down to +0.8 cm when explicitly hovering/grasping,
+        # while still blocking any table crash.
+        min_z = (float(z_table) + 0.008) if z_table is not None else None
+        if min_z is not None and float(z) < min_z - 1e-4:
             return {
                 "ok": False,
                 "message": (
-                    f"会低于桌面下限：目标 z={float(z) * 100:.1f} cm < "
-                    f"{(float(z_table) + float(clearance)) * 100:.1f} cm（已拒绝）"
+                    f"会低于桌面安全下限：目标 z={float(z) * 100:.1f} cm < "
+                    f"{min_z * 100:.1f} cm（桌面 {float(z_table) * 100:.1f} + 0.8 cm，已拒绝）"
                 ),
             }
-        prefix = f"{side}_arm_"
-        cur_pcts = {
-            j["name"][len(prefix):]: j["pct"]
-            for j in st.get("joints") or []
-            if j["name"].startswith(prefix)
-        }
+        cur_pcts = self._arm_pcts_from_state(st, side=side)
         cur_xyz = urdf_tip_fk(cur_pcts, side=side)
-        ik = urdf_tip_ik((float(x), float(y), float(z)), cur_pcts, side=side)
+        ik = urdf_tip_ik(
+            (float(x), float(y), float(z)),
+            cur_pcts,
+            side=side,
+            pitch_deg=pitch_deg,
+            wrist_roll_deg=wrist_roll_deg,
+        )
         if not ik["ok"]:
             return {
                 "ok": False,
@@ -809,46 +1096,45 @@ class RobotSkills:
                 "current_xyz": [round(v, 4) for v in cur_xyz],
                 "ik": ik,
             }
-        targets = {f"{prefix}{k}": v for k, v in ik["target_pct"].items()}
-        ws = _SimpleWS(self.ws_url, timeout=self.timeout)
-        try:
-            ws.recv_json(timeout=self.timeout)
-            for name, pct in targets.items():
-                ws.send_json({"type": "joint", "name": name, "pct": pct})
-        finally:
-            ws.close()
+        mv = self.move_arm_joints(ik["target_pct"], side=side, speed_frac=speed_frac, wait=wait)
         res: dict[str, Any] = {
-            "ok": True,
+            "ok": bool(mv.get("ok")),
             "side": side,
             "target": {"x": round(float(x), 4), "y": round(float(y), 4), "z": round(float(z), 4)},
             "planned_xyz": ik["actual_xyz"],
+            "planned_pitch_deg": ik["actual_pitch_deg"],
             "ee_err_m": ik["ee_err_m"],
             "target_pct": ik["target_pct"],
+            "duration_s": mv.get("duration_s"),
+            "speed_frac": mv.get("speed_frac"),
+            "message": mv.get("message"),
         }
-        if not wait:
+        if not wait or not mv.get("ok"):
             return res
-        settled = self._wait_joints_settled(targets, tol_pct=2.5, timeout=35.0)
         st2 = self.get_state()
-        end_pcts = {
-            j["name"][len(prefix):]: j["pct"]
-            for j in st2.get("joints") or []
-            if j["name"].startswith(prefix)
-        }
-        end_xyz = urdf_tip_fk(end_pcts, side=side)
-        res["final_xyz"] = [round(v, 4) for v in end_xyz]
-        res["settled"] = settled
-        if not settled.get("ok"):
-            res["ok"] = False
-            res["message"] = settled.get("message", "未到位")
+        end_pose = urdf_tip_pose(self._arm_pcts_from_state(st2, side=side), side=side)
+        res["final_xyz"] = [round(v, 4) for v in end_pose["tip_xyz"]]
+        res["final_pitch_deg"] = round(end_pose["pitch_deg"], 1)
         return res
 
-    def set_gripper(self, width_mm: float, *, side: str = "left", wait: bool = True) -> dict[str, Any]:
+    def set_gripper(
+        self,
+        width_mm: float,
+        *,
+        side: str = "left",
+        speed_frac: float | None = DEFAULT_GRIPPER_SPEED,
+        wait: bool = True,
+    ) -> dict[str, Any]:
         cid = f"gr-{secrets.token_hex(3)}"
-        res = self._ws_command(
-            {"type": "arm.gripper", "id": cid, "side": side, "width_mm": float(width_mm)},
-            expect_type="arm.result",
-            cmd_id=cid,
-        )
+        payload: dict[str, Any] = {
+            "type": "arm.gripper",
+            "id": cid,
+            "side": side,
+            "width_mm": float(width_mm),
+        }
+        if speed_frac is not None:
+            payload["speed_frac"] = float(speed_frac)
+        res = self._ws_command(payload, expect_type="arm.result", cmd_id=cid)
         if not res.get("ok") or not wait:
             return res
         idle = self._wait_arm_idle()
@@ -978,18 +1264,334 @@ class RobotSkills:
         u: float,
         v: float,
         *,
-        height_cm: float = 8.0,
+        height_cm: float = 10.0,
+        pitch_deg: float | None = -80.0,
         side: str = "left",
+        speed_frac: float = DEFAULT_TRANSIT_SPEED,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         pt = self.pixel_to_table(scene_name, u, v)
         target_z = pt["z_table"] + height_cm / 100.0
-        plan = {"x": pt["x"], "y": pt["y"], "z": round(target_z, 4), "scene": scene_name, "side": side}
+        plan = {
+            "x": pt["x"],
+            "y": pt["y"],
+            "z": round(target_z, 4),
+            "pitch_deg": pitch_deg,
+            "scene": scene_name,
+            "side": side,
+        }
         if dry_run:
-            return {"ok": True, "dry_run": True, "plan": plan}
-        res = self.goto_xyz(plan["x"], plan["y"], plan["z"], side=side, wait=True)
+            ik = urdf_tip_ik((plan["x"], plan["y"], plan["z"]), WORK_POSE_JOINTS,
+                             side=side, pitch_deg=pitch_deg)
+            return {"ok": ik["ok"], "dry_run": True, "plan": plan, "ik": ik}
+        res = self.goto_xyz(
+            plan["x"], plan["y"], plan["z"],
+            side=side, pitch_deg=pitch_deg, speed_frac=speed_frac, wait=True,
+        )
         res["plan"] = plan
         return res
+
+    def pick_at_pixel(
+        self,
+        scene_name: str,
+        u: float,
+        v: float,
+        *,
+        side: str = "left",
+        grip_mm: float = 14.0,
+        open_mm: float = 68.0,
+        hover_cm: float = 10.0,
+        grasp_cm: float = 0.9,
+        pitch_deg: float = -90.0,
+        transit_speed: float = DEFAULT_TRANSIT_SPEED,
+        approach_speed: float = DEFAULT_APPROACH_SPEED,
+        lift_speed: float = DEFAULT_LIFT_SPEED,
+        gripper_speed: float = DEFAULT_GRIPPER_SPEED,
+        verify_grasp: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """System 1 atomic top-down pick at head-camera pixel ``(u, v)``.
+
+        Pre-solves branch-consistent 5-DoF URDF IK for hover & grasp before
+        moving, then executes in 5 zero-LLM minimum-jerk phases:
+          1. Transit to hover above ``(u, v)`` while opening gripper (fast)
+          2. Vertical downward straddle descent to ``grasp_cm`` (slow)
+          3. Pinch close to ``grip_mm`` (torque-limited at 30%)
+          4. Proprioceptive grasp verification (stall width / load check; aborts
+             before carrying if the gripper closed on empty air)
+          5. Lift smoothly back to ``hover_cm``
+        """
+        t_start = time.monotonic()
+        pt = self.pixel_to_table(scene_name, u, v)
+        z_table = float(pt["z_table"])
+        grasp_cm_safe = max(0.8, float(grasp_cm))
+        hover_cm_safe = max(grasp_cm_safe + 4.0, float(hover_cm))
+        z_hover = round(z_table + hover_cm_safe / 100.0, 4)
+        z_grasp = round(z_table + grasp_cm_safe / 100.0, 4)
+
+        # Read live seed when not dry-running; fall back to WORK_POSE_JOINTS offline
+        seed = dict(WORK_POSE_JOINTS)
+        gripper_max_mm = 70.0
+        if not dry_run:
+            st = self.get_state()
+            if not st.get("connected") or not st.get("torque") or st.get("estop"):
+                return {
+                    "ok": False,
+                    "message": (f"机器人未就绪: connected={st.get('connected')} "
+                                f"torque={st.get('torque')} estop={st.get('estop')}"),
+                }
+            seed = self._arm_pcts_from_state(st, side=side) or seed
+            gripper_max_mm = float((st.get("arm") or {}).get("gripper_max_mm") or 70.0)
+
+        # Pre-solve both hover and grasp IK before issuing any motor command
+        ik_hover = urdf_tip_ik((pt["x"], pt["y"], z_hover), seed, side=side, pitch_deg=pitch_deg)
+        if not ik_hover["ok"]:
+            return {
+                "ok": False,
+                "stage": "plan_hover",
+                "message": f"悬停点不可达：URDF IK 误差 {ik_hover['ee_err_m'] * 100:.1f} cm",
+                "point": pt,
+                "ik_hover": ik_hover,
+            }
+        ik_grasp = urdf_tip_ik(
+            (pt["x"], pt["y"], z_grasp),
+            ik_hover["target_pct"],
+            side=side,
+            pitch_deg=pitch_deg,
+        )
+        if not ik_grasp["ok"]:
+            return {
+                "ok": False,
+                "stage": "plan_grasp",
+                "message": f"抓取点不可达：URDF IK 误差 {ik_grasp['ee_err_m'] * 100:.1f} cm",
+                "point": pt,
+                "ik_hover": ik_hover,
+                "ik_grasp": ik_grasp,
+            }
+
+        open_pct = round(max(0.0, min(100.0, float(open_mm) / gripper_max_mm * 100.0)), 1)
+        grasp_pose_check = urdf_tip_pose(
+            {**ik_grasp["target_pct"], "gripper": open_pct}, side=side
+        )
+        plan = {
+            "scene": scene_name,
+            "side": side,
+            "pixel": [float(u), float(v)],
+            "table_xy": [pt["x"], pt["y"]],
+            "z_table": z_table,
+            "hover": {
+                "xyz": [pt["x"], pt["y"], z_hover],
+                "actual_xyz": ik_hover["actual_xyz"],
+                "pitch_deg": ik_hover["actual_pitch_deg"],
+                "ee_err_m": ik_hover["ee_err_m"],
+                "joints": {**ik_hover["target_pct"], "gripper": open_pct},
+            },
+            "grasp": {
+                "xyz": [pt["x"], pt["y"], z_grasp],
+                "actual_xyz": ik_grasp["actual_xyz"],
+                "pitch_deg": ik_grasp["actual_pitch_deg"],
+                "ee_err_m": ik_grasp["ee_err_m"],
+                "moving_jaw_z": round(grasp_pose_check["moving_tip_xyz"][2], 4),
+                "joints": ik_grasp["target_pct"],
+                "grip_mm": float(grip_mm),
+            },
+            "speeds": {
+                "transit": transit_speed,
+                "approach": approach_speed,
+                "lift": lift_speed,
+                "gripper": gripper_speed,
+            },
+        }
+        if dry_run:
+            return {"ok": True, "dry_run": True, "plan": plan}
+
+        trace: list[dict[str, Any]] = []
+        # Phase 1: Transit to hover + open gripper simultaneously
+        r1 = self.move_arm_joints(
+            plan["hover"]["joints"], side=side, speed_frac=transit_speed, wait=True
+        )
+        trace.append({"step": "hover_and_open", "ok": r1.get("ok"),
+                      "duration_s": r1.get("duration_s"), "message": r1.get("message")})
+        if not r1.get("ok"):
+            return {"ok": False, "failed_step": "hover_and_open", "plan": plan, "trace": trace}
+
+        # Phase 2: Slow vertical descent to grasp height
+        r2 = self.move_arm_joints(
+            ik_grasp["target_pct"], side=side, speed_frac=approach_speed, wait=True
+        )
+        trace.append({"step": "descend", "ok": r2.get("ok"),
+                      "duration_s": r2.get("duration_s"), "message": r2.get("message")})
+        if not r2.get("ok"):
+            return {"ok": False, "failed_step": "descend", "plan": plan, "trace": trace}
+
+        # Phase 3: Pinch close gripper (hardware torque limit 30% prevents crush)
+        r3 = self.set_gripper(grip_mm, side=side, speed_frac=min(gripper_speed, 0.38), wait=True)
+        trace.append({"step": "grasp", "ok": r3.get("ok"), "message": r3.get("message")})
+        if not r3.get("ok"):
+            return {"ok": False, "failed_step": "grasp", "plan": plan, "trace": trace}
+
+        # Phase 4: Proprioceptive grasp check (zero-latency, before lifting/carrying!)
+        # When an object sits between the jaws, the 30% torque limit stalls the
+        # jaw wider than commanded grip_mm and/or maintains non-zero gripper load.
+        st_grip = self.get_state()
+        grip_joint = next(
+            (j for j in (st_grip.get("joints") or []) if j["name"] == f"{side}_arm_gripper"),
+            {},
+        )
+        actual_mm = float((st_grip.get("arm") or {}).get("gripper_mm") or 0.0)
+        grip_load = float(grip_joint.get("load") or 0.0)
+        stall_gap_mm = round(actual_mm - float(grip_mm), 1)
+        grasp_verified = (stall_gap_mm >= 3.0) or (grip_load >= 40.0)
+        trace.append({
+            "step": "verify_grasp",
+            "ok": grasp_verified if verify_grasp else True,
+            "grasp_verified": grasp_verified,
+            "cmd_mm": float(grip_mm),
+            "actual_mm": round(actual_mm, 1),
+            "stall_gap_mm": stall_gap_mm,
+            "grip_load": grip_load,
+        })
+        if verify_grasp and not grasp_verified:
+            # Retreat safely to hover so we don't leave the arm on the table
+            self.move_arm_joints(
+                {**ik_hover["target_pct"], "gripper": open_pct},
+                side=side, speed_frac=lift_speed, wait=True,
+            )
+            return {
+                "ok": False,
+                "failed_step": "verify_grasp",
+                "grasp_verified": False,
+                "message": (
+                    f"未检测到夹住物体（目标 {grip_mm:.0f}mm / 实测 {actual_mm:.1f}mm，"
+                    f"负载 {grip_load:.0f}），已抬起中止，未继续空抓投篮"
+                ),
+                "elapsed_s": round(time.monotonic() - t_start, 2),
+                "plan": plan,
+                "trace": trace,
+            }
+
+        # Phase 5: Lift smoothly back to hover height
+        r4 = self.move_arm_joints(
+            ik_hover["target_pct"], side=side, speed_frac=lift_speed, wait=True
+        )
+        trace.append({"step": "lift", "ok": r4.get("ok"),
+                      "duration_s": r4.get("duration_s"), "message": r4.get("message")})
+        if not r4.get("ok"):
+            return {"ok": False, "failed_step": "lift", "plan": plan, "trace": trace}
+
+        return {
+            "ok": True,
+            "grasp_verified": grasp_verified,
+            "elapsed_s": round(time.monotonic() - t_start, 2),
+            "plan": plan,
+            "trace": trace,
+        }
+
+    def place_in_basket(
+        self,
+        *,
+        side: str = "left",
+        slot: str = "left",
+        open_mm: float = 68.0,
+        transit_speed: float = DEFAULT_TRANSIT_SPEED,
+        gripper_speed: float = DEFAULT_GRIPPER_SPEED,
+        return_home: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """System 1 atomic place: carry to front basket, release, optionally fold home."""
+        t_start = time.monotonic()
+        drop_joints = BASKET_DROP_POSES.get((side, slot)) or BASKET_DROP_POSES.get((side, side))
+        if drop_joints is None:
+            return {"ok": False, "message": f"未定义篮子投放位姿: side={side}, slot={slot}"}
+        drop_pose = urdf_tip_pose(drop_joints, side=side)
+        plan = {
+            "side": side,
+            "slot": slot,
+            "drop_joints": dict(drop_joints),
+            "drop_tip_xyz": [round(v, 4) for v in drop_pose["tip_xyz"]],
+            "open_mm": float(open_mm),
+            "return_home": bool(return_home),
+            "transit_speed": transit_speed,
+        }
+        if dry_run:
+            return {"ok": True, "dry_run": True, "plan": plan}
+
+        trace: list[dict[str, Any]] = []
+        r1 = self.move_arm_joints(drop_joints, side=side, speed_frac=transit_speed, wait=True)
+        trace.append({"step": "carry_to_basket", "ok": r1.get("ok"),
+                      "duration_s": r1.get("duration_s"), "message": r1.get("message")})
+        if not r1.get("ok"):
+            return {"ok": False, "failed_step": "carry_to_basket", "plan": plan, "trace": trace}
+
+        r2 = self.set_gripper(open_mm, side=side, speed_frac=gripper_speed, wait=True)
+        trace.append({"step": "release", "ok": r2.get("ok"), "message": r2.get("message")})
+        if not r2.get("ok"):
+            return {"ok": False, "failed_step": "release", "plan": plan, "trace": trace}
+
+        if return_home:
+            r3 = self.home(side=side, speed_frac=transit_speed, wait=True)
+            trace.append({"step": "home", "ok": r3.get("ok"), "message": r3.get("message")})
+            if not r3.get("ok"):
+                return {"ok": False, "failed_step": "home", "plan": plan, "trace": trace}
+
+        return {
+            "ok": True,
+            "elapsed_s": round(time.monotonic() - t_start, 2),
+            "plan": plan,
+            "trace": trace,
+        }
+
+    def pick_to_basket(
+        self,
+        scene_name: str,
+        u: float,
+        v: float,
+        *,
+        side: str = "left",
+        slot: str = "left",
+        grip_mm: float = 14.0,
+        open_mm: float = 68.0,
+        hover_cm: float = 10.0,
+        grasp_cm: float = 0.9,
+        pitch_deg: float = -90.0,
+        transit_speed: float = DEFAULT_TRANSIT_SPEED,
+        approach_speed: float = DEFAULT_APPROACH_SPEED,
+        verify_grasp: bool = True,
+        return_home: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """End-to-end System 1 atomic pick-from-table + verify + place-in-basket."""
+        t_start = time.monotonic()
+        pick_res = self.pick_at_pixel(
+            scene_name, u, v,
+            side=side,
+            grip_mm=grip_mm,
+            open_mm=open_mm,
+            hover_cm=hover_cm,
+            grasp_cm=grasp_cm,
+            pitch_deg=pitch_deg,
+            transit_speed=transit_speed,
+            approach_speed=approach_speed,
+            verify_grasp=verify_grasp,
+            dry_run=dry_run,
+        )
+        if not pick_res.get("ok"):
+            return {"ok": False, "phase": "pick", "pick": pick_res}
+        place_res = self.place_in_basket(
+            side=side,
+            slot=slot,
+            open_mm=open_mm,
+            transit_speed=transit_speed,
+            return_home=return_home,
+            dry_run=dry_run,
+        )
+        return {
+            "ok": bool(place_res.get("ok")),
+            "dry_run": dry_run,
+            "elapsed_s": round(time.monotonic() - t_start, 2),
+            "pick": pick_res,
+            "place": place_res,
+        }
 
     def push_pixels(
         self,
@@ -1001,7 +1603,10 @@ class RobotSkills:
         *,
         push_height_cm: float = 3.0,
         hover_height_cm: float = 9.0,
+        pitch_deg: float = -75.0,
         side: str = "left",
+        transit_speed: float = DEFAULT_TRANSIT_SPEED,
+        push_speed: float = DEFAULT_APPROACH_SPEED,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         p1 = self.pixel_to_table(scene_name, u1, v1)
@@ -1009,17 +1614,18 @@ class RobotSkills:
         z_hover = round(p1["z_table"] + hover_height_cm / 100.0, 4)
         z_push = round(p1["z_table"] + push_height_cm / 100.0, 4)
         waypoints = [
-            ("hover_start", p1["x"], p1["y"], z_hover),
-            ("descend", p1["x"], p1["y"], z_push),
-            ("push_end", p2["x"], p2["y"], z_push),
-            ("lift", p2["x"], p2["y"], z_hover),
+            ("hover_start", p1["x"], p1["y"], z_hover, transit_speed),
+            ("descend", p1["x"], p1["y"], z_push, push_speed),
+            ("push_end", p2["x"], p2["y"], z_push, push_speed),
+            ("lift", p2["x"], p2["y"], z_hover, transit_speed),
         ]
         if dry_run:
             return {"ok": True, "dry_run": True, "waypoints": waypoints}
         trace = []
-        for label, x, y, z in waypoints:
-            res = self.goto_xyz(x, y, z, side=side, wait=True)
-            trace.append({"step": label, "ok": res.get("ok"), "message": res.get("message"), "ee": res.get("final_ee")})
+        for label, x, y, z, spd in waypoints:
+            res = self.goto_xyz(x, y, z, side=side, pitch_deg=pitch_deg, speed_frac=spd, wait=True)
+            trace.append({"step": label, "ok": res.get("ok"), "message": res.get("message"),
+                          "xyz": res.get("final_xyz")})
             if not res.get("ok"):
                 return {"ok": False, "failed_step": label, "trace": trace}
         return {"ok": True, "trace": trace}
@@ -1058,15 +1664,18 @@ def main(argv: list[str] | None = None) -> int:
     p_mv.add_argument("--dy", type=float, default=0.0)
     p_mv.add_argument("--dz", type=float, default=0.0)
 
-    p_gt = sub.add_parser("goto", help="Absolute base-frame move (metres)")
+    p_gt = sub.add_parser("goto", help="Absolute base-frame move (metres, 5-DoF URDF IK)")
     p_gt.add_argument("--side", choices=("left", "right"), default="left")
     p_gt.add_argument("--x", type=float, required=True)
     p_gt.add_argument("--y", type=float, required=True)
     p_gt.add_argument("--z", type=float, required=True)
+    p_gt.add_argument("--pitch", type=float, default=None, help="Optional gripper pitch deg (e.g. -80 = top-down)")
+    p_gt.add_argument("--speed", type=float, default=None, help="Optional per-move speed_frac (e.g. 0.13)")
 
     p_gr = sub.add_parser("gripper", help="Set gripper width in mm (0..70)")
     p_gr.add_argument("--side", choices=("left", "right"), default="left")
     p_gr.add_argument("--mm", type=float, required=True)
+    p_gr.add_argument("--speed", type=float, default=DEFAULT_GRIPPER_SPEED)
 
     p_rl = sub.add_parser("roll", help="Rotate wrist roll by delta degrees (-90..90)")
     p_rl.add_argument("--side", choices=("left", "right"), default="left")
@@ -1078,6 +1687,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_jt = sub.add_parser("joints", help="Smoothly move joints to pct targets (e.g. left_arm_wrist_flex=94)")
     p_jt.add_argument("pairs", nargs="+", help="name=pct pairs")
+    p_jt.add_argument("--speed", type=float, default=None, help="Optional per-move speed_frac (0.01..0.18)")
 
     p_bs = sub.add_parser("base", help="Short bounded base move (auto base_stop)")
     p_bs.add_argument("--vx", type=float, default=0.0)
@@ -1121,9 +1731,51 @@ def main(argv: list[str] | None = None) -> int:
     p_hv.add_argument("--scene", required=True)
     p_hv.add_argument("--u", type=float, required=True)
     p_hv.add_argument("--v", type=float, required=True)
-    p_hv.add_argument("--height-cm", type=float, default=8.0)
+    p_hv.add_argument("--height-cm", type=float, default=10.0)
+    p_hv.add_argument("--pitch", type=float, default=-80.0)
     p_hv.add_argument("--side", choices=("left", "right"), default="left")
+    p_hv.add_argument("--speed", type=float, default=DEFAULT_TRANSIT_SPEED)
     p_hv.add_argument("--dry-run", action="store_true")
+
+    p_pk = sub.add_parser("pick-pixel", help="System 1 atomic top-down pick at pixel (u,v)")
+    p_pk.add_argument("--scene", required=True)
+    p_pk.add_argument("--u", type=float, required=True)
+    p_pk.add_argument("--v", type=float, required=True)
+    p_pk.add_argument("--side", choices=("left", "right"), default="left")
+    p_pk.add_argument("--grip-mm", type=float, default=14.0)
+    p_pk.add_argument("--open-mm", type=float, default=68.0)
+    p_pk.add_argument("--hover-cm", type=float, default=10.0)
+    p_pk.add_argument("--grasp-cm", type=float, default=0.9)
+    p_pk.add_argument("--pitch", type=float, default=-90.0)
+    p_pk.add_argument("--transit-speed", type=float, default=DEFAULT_TRANSIT_SPEED)
+    p_pk.add_argument("--approach-speed", type=float, default=DEFAULT_APPROACH_SPEED)
+    p_pk.add_argument("--no-verify", action="store_true", help="Skip proprioceptive grasp check")
+    p_pk.add_argument("--dry-run", action="store_true")
+
+    p_pl = sub.add_parser("place-basket", help="System 1 atomic drop into front basket (+ home)")
+    p_pl.add_argument("--side", choices=("left", "right"), default="left")
+    p_pl.add_argument("--slot", choices=("left", "center", "right"), default="left")
+    p_pl.add_argument("--open-mm", type=float, default=68.0)
+    p_pl.add_argument("--transit-speed", type=float, default=DEFAULT_TRANSIT_SPEED)
+    p_pl.add_argument("--no-home", action="store_true")
+    p_pl.add_argument("--dry-run", action="store_true")
+
+    p_p2b = sub.add_parser("pick-to-basket", help="End-to-end atomic pick at (u,v) -> verify -> basket -> home")
+    p_p2b.add_argument("--scene", required=True)
+    p_p2b.add_argument("--u", type=float, required=True)
+    p_p2b.add_argument("--v", type=float, required=True)
+    p_p2b.add_argument("--side", choices=("left", "right"), default="left")
+    p_p2b.add_argument("--slot", choices=("left", "center", "right"), default="left")
+    p_p2b.add_argument("--grip-mm", type=float, default=14.0)
+    p_p2b.add_argument("--open-mm", type=float, default=68.0)
+    p_p2b.add_argument("--hover-cm", type=float, default=10.0)
+    p_p2b.add_argument("--grasp-cm", type=float, default=0.9)
+    p_p2b.add_argument("--pitch", type=float, default=-90.0)
+    p_p2b.add_argument("--transit-speed", type=float, default=DEFAULT_TRANSIT_SPEED)
+    p_p2b.add_argument("--approach-speed", type=float, default=DEFAULT_APPROACH_SPEED)
+    p_p2b.add_argument("--no-verify", action="store_true")
+    p_p2b.add_argument("--no-home", action="store_true")
+    p_p2b.add_argument("--dry-run", action="store_true")
 
     p_ps = sub.add_parser("push-pixels", help="Push from pixel (u1,v1) to (u2,v2)")
     p_ps.add_argument("--scene", required=True)
@@ -1162,9 +1814,11 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "move":
         res = skills.move_delta(args.dx, args.dy, args.dz, side=args.side)
     elif args.cmd == "goto":
-        res = skills.goto_xyz(args.x, args.y, args.z, side=args.side)
+        res = skills.goto_xyz(
+            args.x, args.y, args.z, side=args.side, pitch_deg=args.pitch, speed_frac=args.speed
+        )
     elif args.cmd == "gripper":
-        res = skills.set_gripper(args.mm, side=args.side)
+        res = skills.set_gripper(args.mm, side=args.side, speed_frac=args.speed)
     elif args.cmd == "roll":
         res = skills.rotate_roll(args.deg, side=args.side)
     elif args.cmd == "head":
@@ -1174,7 +1828,7 @@ def main(argv: list[str] | None = None) -> int:
         for item in args.pairs:
             k, v = item.split("=", 1)
             targets[k.strip()] = float(v)
-        res = skills.set_joints_pct(targets)
+        res = skills.set_joints_pct(targets, speed_frac=args.speed)
     elif args.cmd == "base":
         res = skills.move_base(args.vx, args.vy, args.vtheta, args.duration)
     elif args.cmd == "release":
@@ -1247,7 +1901,32 @@ def main(argv: list[str] | None = None) -> int:
         res = skills.pixel_to_table(args.scene, args.u, args.v)
     elif args.cmd == "hover-pixel":
         res = skills.hover_pixel(
-            args.scene, args.u, args.v, height_cm=args.height_cm, side=args.side, dry_run=args.dry_run
+            args.scene, args.u, args.v,
+            height_cm=args.height_cm, pitch_deg=args.pitch,
+            side=args.side, speed_frac=args.speed, dry_run=args.dry_run,
+        )
+    elif args.cmd == "pick-pixel":
+        res = skills.pick_at_pixel(
+            args.scene, args.u, args.v,
+            side=args.side, grip_mm=args.grip_mm, open_mm=args.open_mm,
+            hover_cm=args.hover_cm, grasp_cm=args.grasp_cm, pitch_deg=args.pitch,
+            transit_speed=args.transit_speed, approach_speed=args.approach_speed,
+            verify_grasp=not args.no_verify, dry_run=args.dry_run,
+        )
+    elif args.cmd == "place-basket":
+        res = skills.place_in_basket(
+            side=args.side, slot=args.slot, open_mm=args.open_mm,
+            transit_speed=args.transit_speed, return_home=not args.no_home,
+            dry_run=args.dry_run,
+        )
+    elif args.cmd == "pick-to-basket":
+        res = skills.pick_to_basket(
+            args.scene, args.u, args.v,
+            side=args.side, slot=args.slot, grip_mm=args.grip_mm, open_mm=args.open_mm,
+            hover_cm=args.hover_cm, grasp_cm=args.grasp_cm, pitch_deg=args.pitch,
+            transit_speed=args.transit_speed, approach_speed=args.approach_speed,
+            verify_grasp=not args.no_verify, return_home=not args.no_home,
+            dry_run=args.dry_run,
         )
     elif args.cmd == "push-pixels":
         res = skills.push_pixels(

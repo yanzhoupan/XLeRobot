@@ -121,10 +121,12 @@ ARM_MAX_SPEED_MPS = 0.03          # end-effector speed cap, 3 cm/s
 # 保证不管是 trajectory 还是 slew 路径，关节都不会超过这个速度。
 # 调试阶段默认 4%/s（约 8–10°/s），所有动作缓慢平稳。
 ARM_MAX_JOINT_FRAC_PER_S = 0.04
-# 夹爪的 pct→行程比和臂关节不同。压到 1.5%/s 时张合要半分钟，明显过慢；
-# 5%/s（45% 行程约 9 秒）是"能看清、但不拖沓"的位置。力矩上限加上之后，
-# 速度已经不再是主要风险来源。
-JOINT_RATE_CAPS = {"gripper": 0.05}
+# 夹爪的 pct→行程比和臂关节不同。力矩上限（30%）已提供硬件级防夹保护，
+# 45%/s 可让 0–68mm 完整开合在 ~2.5–3s 内平滑完成（全局默认仍受 max_joint_frac_per_s 约束）。
+JOINT_RATE_CAPS = {"gripper": 0.45}
+ARM_MIN_COMMAND_SPEED_FRAC = 0.01
+ARM_MAX_COMMAND_SPEED_FRAC = 0.18       # 单条轨迹指令的硬速度上限（18%/s，最小加加速度曲线）
+GRIPPER_MAX_COMMAND_SPEED_FRAC = 0.45   # 夹爪单条指令的硬速度上限（45%/s，已由 30% 硬件力矩保护）
 # 力矩上限（0–1000 = 0–100%）。这是**硬件级**保护：
 # 舵机自己限制出力，主机采样多慢都不会漏，也不会因为软件 bug 失效。
 # 实测 STS3215 的 Torque_Limit(48) 可直接读写、无需解锁 EEPROM，
@@ -144,8 +146,10 @@ ARM_COLLISION_JUMP = 150
 # 贴着机械限位持续受力（平稳，不是碰撞）的提醒阈值
 ARM_LIMIT_LOAD = 150
 ARM_TEMP_STOP_C = 50.0            # same threshold as calibration.py
+ARM_TEMP_CONSECUTIVE = 2          # consecutive over-temp polls before latching stop (filters 1-frame bus glitches)
 ARM_SETTLE_RAW = 1                # one raw tick counts as "at target"
-ARM_SETTLE_GRACE_S = 3.0          # after the profile ends, give the servo this long
+ARM_SETTLE_GRACE_S = 0.8          # after the profile ends, tolerate tiny gravity droop for this long
+GRIPPER_STALL_GRACE_S = 0.5       # pinched gripper stalled by 30% torque limit settles even faster
 ARM_SETTLE_FRAC = 0.005           # ... and tolerate 0.5 % of travel as following error
 ARM_HOME_EE = (0.29, 0.1952, 0.55)  # base frame; ~70 % reach, +-5 cm reachable
 GRIPPER_MAX_MM = float(os.environ.get("XLEROBOT_GRIPPER_MAX_MM", "70"))
@@ -663,17 +667,27 @@ class BaseBackend:
         return t * t * (3.0 - 2.0 * t)
 
     @staticmethod
-    def _arm_duration(distance_m: float) -> float:
-        """Duration for a smoothstep profile whose peak speed is the cap.
+    def _min_jerk(t: float) -> float:
+        """Quintic minimum-jerk easing: s(0)=0, s(1)=1, v(0)=v(1)=0, a(0)=a(1)=0.
 
-        smoothstep's peak derivative is 1.5, so distance/0.03 s would exceed
-        3 cm/s at the midpoint; 1.5 * distance / v_max keeps the peak at the
-        contract limit.
+        Peak derivative is 1.875 at t=0.5, giving zero-impact start/stop on
+        STS3215 servos even during brisk transit moves.
         """
-        return max(0.10, 1.5 * max(0.0, distance_m) / ARM_MAX_SPEED_MPS)
+        t = clamp(t, 0.0, 1.0)
+        return t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+
+    @staticmethod
+    def _arm_duration(distance_m: float) -> float:
+        """Duration for a minimum-jerk profile whose peak speed is the cap.
+
+        min-jerk's peak derivative is 1.875, so 1.875 * distance / v_max keeps
+        the Cartesian peak speed at the contract limit.
+        """
+        return max(0.10, 1.875 * max(0.0, distance_m) / ARM_MAX_SPEED_MPS)
 
     def _start_arm_motion_locked(self, end_pct: dict[str, float], duration: float,
-                                 action: str) -> None:
+                                 action: str,
+                                 speed_frac: float | None = None) -> None:
         start = {}
         for short in end_pct:
             joint = self._arm_joint(short)
@@ -682,33 +696,48 @@ class BaseBackend:
             start[short] = joint.pct
             raw = joint.pct_to_raw(joint.pct)
             # Freeze both target and last commanded goal at the current pose.
-            # The motion profile below then advances goal directly at the
-            # contract's <=3 cm/s; the generic 1 %/tick slew is far too slow
-            # for a 10 cm move and would trip the 20 s watchdog.
+            # The motion profile below then advances goal directly along the
+            # minimum-jerk curve without slew lag.
             joint.target = raw
             joint.goal = raw
             joint.goal_f = float(raw)
-        # 关节空间硬限速：时长原先是按"末端移动了多少米"算的，完全没看关节要转
-        # 多少度。末端 4cm 的指令可能让某个关节转过 40% 行程，2 秒内跑完就是
-        # 20%/s（smoothstep 峰值 ×1.5 = 30%/s），是正常限速的两倍，看起来像"飞
-        # 过去"。这里按最大关节跨度反推最短时长，任何路径都不会超速。
+        # 关节空间硬限速：按每个关节跨度与单条指令的生效限速反推最短时长，
+        # 保证最小加加速度曲线（峰值斜率 1.875）在任何时刻都不会超速。
+        # 若调用方显式传入 speed_frac（如空载高速转移 0.13、接触慢速 0.05），
+        # 只作用于本次轨迹，不修改全局 max_joint_frac_per_s 或 limits.json。
+        gripper_only = bool(start) and all(short == "gripper" for short in start)
+        if speed_frac is not None:
+            hard_cap = (GRIPPER_MAX_COMMAND_SPEED_FRAC
+                        if gripper_only else ARM_MAX_COMMAND_SPEED_FRAC)
+            eff_base = clamp(float(speed_frac), ARM_MIN_COMMAND_SPEED_FRAC, hard_cap)
+        else:
+            eff_base = self.max_joint_frac_per_s
+
         max_span = 0.0
+        min_duration = 0.0
         for short, start_pct in start.items():
-            max_span = max(max_span, abs(end_pct[short] - start_pct) / 100.0)
-        eff = self.max_joint_frac_per_s
-        for short in start:
-            eff = min(eff, JOINT_RATE_CAPS.get(short, self.max_joint_frac_per_s))
-        min_duration = 1.5 * max_span / eff
+            span = abs(float(end_pct[short]) - start_pct) / 100.0
+            max_span = max(max_span, span)
+            if short == "gripper" and speed_frac is not None:
+                # Gripper is hardware torque-limited (30%); don't let opening the
+                # jaw drag out a simultaneous 5-axis hover transit.
+                eff_j = min(GRIPPER_MAX_COMMAND_SPEED_FRAC, max(eff_base, eff_base * 2.5))
+            else:
+                eff_j = min(eff_base, JOINT_RATE_CAPS.get(short, eff_base))
+            if span > 1e-6:
+                min_duration = max(min_duration, 1.875 * span / eff_j)
         if duration < min_duration:
             duration = min_duration
-            self.log(f"按关节限速拉长动作时长至 {duration:.2f}s（最大跨度 {max_span * 100:.0f}%）",
-                     "warn")
+            if speed_frac is None:
+                self.log(f"按关节限速拉长动作时长至 {duration:.2f}s（最大跨度 {max_span * 100:.0f}%）",
+                         "warn")
 
         self.arm_motion = {
             "start": start,
             "end": {short: clamp(float(pct), 0.0, 100.0)
                     for short, pct in end_pct.items()},
             "duration": max(0.05, float(duration)),
+            "speed_frac": round(eff_base, 4),
             "t0": time.monotonic(),
         }
         self.arm_busy = True
@@ -721,7 +750,7 @@ class BaseBackend:
             return
         elapsed = now - float(motion["t0"])
         progress = clamp(elapsed / float(motion["duration"]), 0.0, 1.0)
-        eased = self._smoothstep(progress)
+        eased = self._min_jerk(progress)
         for short, start in motion["start"].items():
             joint = self._arm_joint(short)
             if joint is None:
@@ -755,24 +784,31 @@ class BaseBackend:
     def _arm_after_tick_locked(self, now: float) -> None:
         if not self.arm_busy:
             return
-        if now - self.arm_t0 > ARM_WATCHDOG_S:
+        motion = self.arm_motion
+        watchdog_s = ARM_WATCHDOG_S
+        if motion is not None:
+            watchdog_s = max(ARM_WATCHDOG_S, float(motion["duration"]) + ARM_SETTLE_GRACE_S + 5.0)
+        if now - self.arm_t0 > watchdog_s:
             self._abort_arm_locked(
-                f"手臂动作超过 {ARM_WATCHDOG_S:.0f} s，已强制停止")
+                f"手臂动作超过 {watchdog_s:.0f} s，已强制停止")
             return
         reason = self._arm_safety_error_locked()
         if reason is not None:
             self._abort_arm_locked(reason)
             return
-        motion = self.arm_motion
         if motion is not None and now - float(motion["t0"]) < float(motion["duration"]):
             return
         settled = self._arm_settled_locked()
         if not settled and motion is not None:
-            grace = float(motion["duration"]) + ARM_SETTLE_GRACE_S
+            grace_s = ARM_SETTLE_GRACE_S
+            if self.arm_action == "gripper":
+                gj = self._arm_joint("gripper")
+                if gj is not None and gj.load >= 100:
+                    grace_s = GRIPPER_STALL_GRACE_S
+            grace = float(motion["duration"]) + grace_s
             if now - float(motion["t0"]) >= grace:
                 # The profile is over and the servo is only chasing its own
-                # following error: stop reporting busy, keep the target as is.
-                self.log("arm: settle grace reached, treating as done", "warn")
+                # following error (or pinched firmly against an object): done.
                 settled = True
         if settled:
             self.arm_busy = False
@@ -815,7 +851,78 @@ class BaseBackend:
         with self.lock:
             return self._arm_state_locked()
 
-    def move_delta(self, dx: float, dy: float, dz: float) -> dict[str, Any]:
+    @staticmethod
+    def _parse_speed_frac(speed_frac: Any) -> tuple[float | None, str | None]:
+        if speed_frac is None:
+            return None, None
+        try:
+            v = float(speed_frac)
+        except (TypeError, ValueError):
+            return None, "speed_frac 必须是数字"
+        if not math.isfinite(v) or v <= 0.0:
+            return None, "speed_frac 必须是正数"
+        return v, None
+
+    def move_arm_joints(self, targets_pct: dict[str, float],
+                        speed_frac: float | None = None) -> dict[str, Any]:
+        """Synchronized minimum-jerk joint-space move on the active arm.
+
+        All joints start and arrive simultaneously with zero start/end velocity
+        and zero start/end acceleration.  Optional ``speed_frac`` overrides the
+        peak joint rate for this trajectory only (capped safely by
+        ARM_MAX_COMMAND_SPEED_FRAC / GRIPPER_MAX_COMMAND_SPEED_FRAC) without
+        mutating global ``limits.json``.
+        """
+        with self.lock:
+            ready = self._arm_ready_locked()
+            if ready is not None:
+                return {"ok": False, "message": ready}
+            if self.arm_busy:
+                return {"ok": False, "message": "手臂正在执行动作，请稍候（或发送 arm.stop）"}
+            safety = self._arm_safety_error_locked()
+            if safety is not None:
+                return {"ok": False, "message": safety}
+            spd, spd_err = self._parse_speed_frac(speed_frac)
+            if spd_err is not None:
+                return {"ok": False, "message": spd_err}
+            if not isinstance(targets_pct, dict) or not targets_pct:
+                return {"ok": False, "message": "targets 必须是非空关节字典"}
+
+            end: dict[str, float] = {}
+            prefix = self.arm_prefix
+            for raw_key, raw_val in targets_pct.items():
+                key = str(raw_key).strip()
+                if key.startswith(prefix):
+                    key = key[len(prefix):]
+                if key not in ARM_JOINTS:
+                    return {"ok": False, "message": f"未知手臂关节: {raw_key!r}"}
+                try:
+                    val = float(raw_val)
+                except (TypeError, ValueError):
+                    return {"ok": False, "message": f"关节 {key} 目标必须是数字"}
+                if not math.isfinite(val):
+                    return {"ok": False, "message": f"关节 {key} 目标必须是有限数字"}
+                end[key] = clamp(val, 0.0, 100.0)
+
+            changes = {self._arm_name(short): pct for short, pct in end.items()}
+            blocked = self._path_check_locked(changes)
+            if blocked is not None:
+                return {"ok": False, "message": blocked}
+
+            self._start_arm_motion_locked(end, 0.10, "joints", speed_frac=spd)
+            self.arm_last_error = None
+            dur = float(self.arm_motion["duration"]) if self.arm_motion else 0.0
+            eff = float(self.arm_motion["speed_frac"]) if self.arm_motion else self.max_joint_frac_per_s
+            return {
+                "ok": True,
+                "targets": {k: round(v, 2) for k, v in end.items()},
+                "duration_s": round(dur, 2),
+                "speed_frac": round(eff, 4),
+                "message": f"平滑关节轨迹 {len(end)} 轴 ({dur:.2f}s @ {eff * 100:.0f}%/s)",
+            }
+
+    def move_delta(self, dx: float, dy: float, dz: float,
+                   speed_frac: float | None = None) -> dict[str, Any]:
         """Move the end effector by a small base-frame delta (metres)."""
         with self.lock:
             ready = self._arm_ready_locked()
@@ -826,6 +933,9 @@ class BaseBackend:
             safety = self._arm_safety_error_locked()
             if safety is not None:
                 return {"ok": False, "message": safety}
+            spd, spd_err = self._parse_speed_frac(speed_frac)
+            if spd_err is not None:
+                return {"ok": False, "message": spd_err}
             try:
                 delta = (float(dx), float(dy), float(dz))
             except (TypeError, ValueError):
@@ -870,7 +980,8 @@ class BaseBackend:
             blocked = self._path_check_locked(changes)
             if blocked is not None:
                 return {"ok": False, "message": blocked}
-            self._start_arm_motion_locked(end, self._arm_duration(result.applied_norm), "move")
+            self._start_arm_motion_locked(end, self._arm_duration(result.applied_norm), "move",
+                                          speed_frac=spd)
             self.arm_last_error = None
             return {
                 "ok": True,
@@ -884,7 +995,8 @@ class BaseBackend:
                 "message": result.message,
             }
 
-    def move_to_xyz(self, x: float, y: float, z: float) -> dict[str, Any]:
+    def move_to_xyz(self, x: float, y: float, z: float,
+                    speed_frac: float | None = None) -> dict[str, Any]:
         """Move the active arm end-effector to an absolute base-frame point (metres)."""
         with self.lock:
             ready = self._arm_ready_locked()
@@ -895,6 +1007,9 @@ class BaseBackend:
             safety = self._arm_safety_error_locked()
             if safety is not None:
                 return {"ok": False, "message": safety}
+            spd, spd_err = self._parse_speed_frac(speed_frac)
+            if spd_err is not None:
+                return {"ok": False, "message": spd_err}
             try:
                 goal = (float(x), float(y), float(z))
             except (TypeError, ValueError):
@@ -946,7 +1061,8 @@ class BaseBackend:
             if blocked is not None:
                 return {"ok": False, "message": blocked}
 
-            self._start_arm_motion_locked(end, self._arm_duration(result.applied_norm), "goto")
+            self._start_arm_motion_locked(end, self._arm_duration(result.applied_norm), "goto",
+                                          speed_frac=spd)
             self.arm_last_error = None
             return {
                 "ok": True,
@@ -962,7 +1078,8 @@ class BaseBackend:
                 "message": result.message,
             }
 
-    def set_gripper_width_mm(self, width_mm: float) -> dict[str, Any]:
+    def set_gripper_width_mm(self, width_mm: float,
+                             speed_frac: float | None = None) -> dict[str, Any]:
         """Command a gripper opening width in millimetres (0..max)."""
         with self.lock:
             ready = self._arm_ready_locked()
@@ -973,6 +1090,9 @@ class BaseBackend:
             safety = self._arm_safety_error_locked()
             if safety is not None:
                 return {"ok": False, "message": safety}
+            spd, spd_err = self._parse_speed_frac(speed_frac)
+            if spd_err is not None:
+                return {"ok": False, "message": spd_err}
             try:
                 width = float(width_mm)
             except (TypeError, ValueError):
@@ -986,7 +1106,8 @@ class BaseBackend:
             joint = self._arm_joint("gripper")
             span = abs(pct - joint.pct) / 100.0
             duration = 0.15 + 0.75 * span
-            self._start_arm_motion_locked({"gripper": pct}, duration, "gripper")
+            self._start_arm_motion_locked({"gripper": pct}, duration, "gripper",
+                                          speed_frac=spd)
             self.arm_last_error = None
             actual = gripper_pct_to_width(pct, self.gripper_max_mm)
             return {
@@ -995,7 +1116,8 @@ class BaseBackend:
                 "message": f"夹爪开口 {actual:.0f} mm",
             }
 
-    def rotate_roll(self, delta_deg: float) -> dict[str, Any]:
+    def rotate_roll(self, delta_deg: float,
+                    speed_frac: float | None = None) -> dict[str, Any]:
         """Rotate the wrist roll by a contract-signed angle (positive = cw)."""
         with self.lock:
             ready = self._arm_ready_locked()
@@ -1006,6 +1128,9 @@ class BaseBackend:
             safety = self._arm_safety_error_locked()
             if safety is not None:
                 return {"ok": False, "message": safety}
+            spd, spd_err = self._parse_speed_frac(speed_frac)
+            if spd_err is not None:
+                return {"ok": False, "message": spd_err}
             try:
                 degrees = float(delta_deg)
             except (TypeError, ValueError):
@@ -1029,7 +1154,8 @@ class BaseBackend:
                 }
             target_pct = clamp(target_pct, 0.0, 100.0)
             duration = max(0.12, 0.9 * abs(degrees) / ARM_ROLL_MAX_DEG)
-            self._start_arm_motion_locked({"wrist_roll": target_pct}, duration, "roll")
+            self._start_arm_motion_locked({"wrist_roll": target_pct}, duration, "roll",
+                                          speed_frac=spd)
             self.arm_last_error = None
             applied = (target_pct - joint.pct) * 360.0 / 100.0 * ROLL_SIGN
             return {
@@ -1298,6 +1424,7 @@ class RealBackend(BaseBackend):
         self._arm_health_fails = 0
         self._prev_loads: dict[str, int] = {}
         self._limit_warned: dict[str, float] = {}
+        self._temp_over_streak: dict[str, int] = {}
 
     def connect(self, port1: str, port2: str, robot_id: str = "my_xlerobot") -> None:
         if self.connected:
@@ -1473,8 +1600,6 @@ class RealBackend(BaseBackend):
                 self._last_arm_health = now + 5.0
             return
         self._arm_health_fails = 0
-        self._prev_loads: dict[str, int] = {}
-        self._limit_warned: dict[str, float] = {}
         for name, value in loads.items():
             joint = self.joints.get(name)
             if joint is not None:
@@ -1546,12 +1671,26 @@ class RealBackend(BaseBackend):
                 self._limit_warned.pop(name, None)
 
         self._prev_loads = now_loads
-        if self.arm_safety_stop is None:
-            for name, value in arm_temps.items():
-                if int(value) > ARM_TEMP_STOP_C:
-                    self.arm_safety_stop = (
-                        f"温度超限: {name} {int(value)}°C > {ARM_TEMP_STOP_C:.0f}°C")
-                    break
+        over_temp_hit: tuple[str, int] | None = None
+        for name, value in arm_temps.items():
+            temp_c = int(value)
+            if temp_c > ARM_TEMP_STOP_C:
+                streak = self._temp_over_streak.get(name, 0) + 1
+                self._temp_over_streak[name] = streak
+                if streak >= ARM_TEMP_CONSECUTIVE and over_temp_hit is None:
+                    over_temp_hit = (name, temp_c)
+                elif streak == 1:
+                    self.log(
+                        f"温度预警（1/{ARM_TEMP_CONSECUTIVE}，排除单帧总线毛刺）："
+                        f"{pretty(name)} {temp_c}°C > {ARM_TEMP_STOP_C:.0f}°C",
+                        "warn",
+                    )
+            else:
+                self._temp_over_streak[name] = 0
+        if self.arm_safety_stop is None and over_temp_hit is not None:
+            name, temp_c = over_temp_hit
+            self.arm_safety_stop = (
+                f"温度超限: {name} {temp_c}°C > {ARM_TEMP_STOP_C:.0f}°C")
         if self.arm_safety_stop is None or self.arm_safety_stop.startswith(("负载超限", "温度超限")):
             # Clear a latched overload once the bus reports a healthy reading.
             if arm_loads and arm_temps and \

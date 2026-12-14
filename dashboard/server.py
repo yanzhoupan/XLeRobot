@@ -328,6 +328,7 @@ class Service:
         if kind == "arm.stop":
             return self._arm_result(data, self.backend.arm_stop())
         try:
+            speed_frac = data.get("speed_frac")
             if kind == "arm.move":
                 frame = data.get("frame", "base")
                 if frame != "base":
@@ -336,7 +337,8 @@ class Service:
                 if not isinstance(delta, dict):
                     raise ValueError("delta 必须是 {x,y,z}（单位：米）")
                 result = self.backend.move_delta(
-                    delta.get("x", 0.0), delta.get("y", 0.0), delta.get("z", 0.0))
+                    delta.get("x", 0.0), delta.get("y", 0.0), delta.get("z", 0.0),
+                    speed_frac=speed_frac)
             elif kind == "arm.goto":
                 frame = data.get("frame", "base")
                 if frame != "base":
@@ -348,15 +350,23 @@ class Service:
                     if axis not in target:
                         raise ValueError(f"target 缺少 {axis}")
                 result = self.backend.move_to_xyz(
-                    target["x"], target["y"], target["z"])
+                    target["x"], target["y"], target["z"],
+                    speed_frac=speed_frac)
+            elif kind == "arm.joints":
+                targets = data.get("targets")
+                if not isinstance(targets, dict):
+                    raise ValueError("targets 必须是 {joint: pct} 字典")
+                result = self.backend.move_arm_joints(targets, speed_frac=speed_frac)
             elif kind == "arm.gripper":
                 if "width_mm" not in data:
                     raise ValueError("缺少 width_mm")
-                result = self.backend.set_gripper_width_mm(float(data["width_mm"]))
+                result = self.backend.set_gripper_width_mm(
+                    float(data["width_mm"]), speed_frac=speed_frac)
             elif kind == "arm.roll":
                 if "delta_deg" not in data:
                     raise ValueError("缺少 delta_deg")
-                result = self.backend.rotate_roll(float(data["delta_deg"]))
+                result = self.backend.rotate_roll(
+                    float(data["delta_deg"]), speed_frac=speed_frac)
             elif kind == "arm.reset":
                 result = self.backend.arm_reset()
             else:  # pragma: no cover - guarded by handle()
@@ -471,7 +481,7 @@ class Service:
             elif kind == "record_home":
                 out.append({"type": "record_home.result",
                             **self.backend.record_home_pose()})
-            elif kind in ("arm.move", "arm.goto", "arm.gripper", "arm.roll",
+            elif kind in ("arm.move", "arm.goto", "arm.joints", "arm.gripper", "arm.roll",
                           "arm.stop", "arm.reset"):
                 out.append(self._handle_arm(data, kind))
             elif kind == "base":
