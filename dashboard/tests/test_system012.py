@@ -72,6 +72,70 @@ class System1IKAndSkillsTests(unittest.TestCase):
         self.assertGreater(plan["hover"]["xyz"][2], plan["grasp"]["xyz"][2] + 0.05)
         self.assertGreater(plan["grasp"]["xyz"][2], plan["z_table"] + 0.005)
         self.assertEqual(res["place"]["plan"]["slot"], "left")
+        self.assertEqual(plan["max_retries"], 2)
+
+    def test_pick_at_pixel_auto_retries_on_air_miss_and_post_lift_slip(self):
+        if not (rs.SCENES_DIR / "desk_main.json").is_file():
+            self.skipTest("desk_main.json not present")
+
+        # Fake online RobotSkills: attempt 1 misses (empty air),
+        # attempt 2 pinches then slips during lift, attempt 3 succeeds & holds!
+        class FakeSkills(rs.RobotSkills):
+            def __init__(self):
+                super().__init__(base_url="http://127.0.0.1:1")
+                self.hold_seq = [
+                    {"holding": False, "cmd_mm": 14.0, "actual_mm": 14.1, "stall_gap_mm": 0.1, "grip_load": 10.0},
+                    {"holding": True, "cmd_mm": 11.5, "actual_mm": 18.0, "stall_gap_mm": 6.5, "grip_load": 280.0},
+                    {"holding": False, "cmd_mm": 11.5, "actual_mm": 11.6, "stall_gap_mm": 0.1, "grip_load": 5.0},
+                    {"holding": True, "cmd_mm": 9.0, "actual_mm": 16.5, "stall_gap_mm": 7.5, "grip_load": 300.0},
+                    {"holding": True, "cmd_mm": 9.0, "actual_mm": 16.4, "stall_gap_mm": 7.4, "grip_load": 295.0},
+                ]
+                self.hold_idx = 0
+                self.place_called = False
+
+            def get_state(self):
+                return {
+                    "connected": True,
+                    "torque": True,
+                    "estop": False,
+                    "arm": {"gripper_max_mm": 70.0},
+                    "joints": [
+                        {"name": f"left_arm_{k}", "pct": v}
+                        for k, v in rs.WORK_POSE_JOINTS.items()
+                    ],
+                }
+
+            def move_arm_joints(self, targets, *, side="left", speed_frac=None, wait=True):
+                return {"ok": True, "duration_s": 0.1, "message": "ok"}
+
+            def set_gripper(self, width_mm, *, side="left", speed_frac=None, wait=True):
+                return {"ok": True, "message": f"gripper {width_mm}"}
+
+            def _check_gripper_holding(self, side, cmd_mm):
+                out = self.hold_seq[self.hold_idx]
+                self.hold_idx += 1
+                return out
+
+            def place_in_basket(self, **_kw):
+                self.place_called = True
+                return {"ok": True}
+
+        fk = FakeSkills()
+        res = fk.pick_to_basket("desk_main", 260, 300, max_retries=2)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["pick"]["attempts"], 3)
+        self.assertTrue(res["pick"]["grasp_verified"])
+        self.assertTrue(fk.place_called)
+
+        # If all attempts miss, must NOT proceed to place_in_basket!
+        fk2 = FakeSkills()
+        fk2.hold_seq = [
+            {"holding": False, "cmd_mm": 14.0, "actual_mm": 14.0, "stall_gap_mm": 0.0, "grip_load": 0.0}
+        ] * 5
+        res2 = fk2.pick_to_basket("desk_main", 260, 300, max_retries=1)
+        self.assertFalse(res2["ok"])
+        self.assertEqual(res2["pick"]["attempts"], 2)
+        self.assertFalse(fk2.place_called)
 
 
 class System2VLMAgentTests(unittest.TestCase):

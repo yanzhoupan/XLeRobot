@@ -1291,6 +1291,31 @@ class RobotSkills:
         res["plan"] = plan
         return res
 
+    def _check_gripper_holding(
+        self, side: str, cmd_mm: float
+    ) -> dict[str, Any]:
+        """Zero-latency proprioceptive grasp/hold check via Pi joint telemetry.
+
+        With 30% hardware Torque_Limit, pinching an object stalls the jaw wider
+        than ``cmd_mm`` (stall_gap >= 3.0 mm) and/or sustains load >= 40.
+        """
+        st = self.get_state()
+        grip_joint = next(
+            (j for j in (st.get("joints") or []) if j["name"] == f"{side}_arm_gripper"),
+            {},
+        )
+        actual_mm = float((st.get("arm") or {}).get("gripper_mm") or 0.0)
+        grip_load = float(grip_joint.get("load") or 0.0)
+        stall_gap_mm = round(actual_mm - float(cmd_mm), 1)
+        holding = (stall_gap_mm >= 3.0) or (grip_load >= 40.0)
+        return {
+            "holding": holding,
+            "cmd_mm": float(cmd_mm),
+            "actual_mm": round(actual_mm, 1),
+            "stall_gap_mm": stall_gap_mm,
+            "grip_load": grip_load,
+        }
+
     def pick_at_pixel(
         self,
         scene_name: str,
@@ -1308,23 +1333,28 @@ class RobotSkills:
         lift_speed: float = DEFAULT_LIFT_SPEED,
         gripper_speed: float = DEFAULT_GRIPPER_SPEED,
         verify_grasp: bool = True,
+        max_retries: int = 2,
+        retry_step_cm: float = 0.6,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """System 1 atomic top-down pick at head-camera pixel ``(u, v)``.
 
         Pre-solves branch-consistent 5-DoF URDF IK for hover & grasp before
-        moving, then executes in 5 zero-LLM minimum-jerk phases:
+        moving, then executes with closed-loop proprioceptive verification and
+        automatic adaptive retries:
           1. Transit to hover above ``(u, v)`` while opening gripper (fast)
           2. Vertical downward straddle descent to ``grasp_cm`` (slow)
           3. Pinch close to ``grip_mm`` (torque-limited at 30%)
-          4. Proprioceptive grasp verification (stall width / load check; aborts
-             before carrying if the gripper closed on empty air)
-          5. Lift smoothly back to ``hover_cm``
+          4. Proprioceptive grasp check (stall width / load); if empty air,
+             automatically re-opens slightly above and retries deeper/tighter
+             up to ``max_retries`` times (never retries on safety faults)
+          5. Lift to ``hover_cm`` + post-lift retention check so slipped
+             objects trigger a retry instead of carrying empty air
         """
         t_start = time.monotonic()
         pt = self.pixel_to_table(scene_name, u, v)
         z_table = float(pt["z_table"])
-        grasp_cm_safe = max(0.8, float(grasp_cm))
+        grasp_cm_safe = max(0.3, float(grasp_cm))
         hover_cm_safe = max(grasp_cm_safe + 4.0, float(hover_cm))
         z_hover = round(z_table + hover_cm_safe / 100.0, 4)
         z_grasp = round(z_table + grasp_cm_safe / 100.0, 4)
@@ -1343,7 +1373,7 @@ class RobotSkills:
             seed = self._arm_pcts_from_state(st, side=side) or seed
             gripper_max_mm = float((st.get("arm") or {}).get("gripper_max_mm") or 70.0)
 
-        # Pre-solve both hover and grasp IK before issuing any motor command
+        # Pre-solve both hover and nominal grasp IK before issuing any motor command
         ik_hover = urdf_tip_ik((pt["x"], pt["y"], z_hover), seed, side=side, pitch_deg=pitch_deg)
         if not ik_hover["ok"]:
             return {
@@ -1379,6 +1409,7 @@ class RobotSkills:
             "pixel": [float(u), float(v)],
             "table_xy": [pt["x"], pt["y"]],
             "z_table": z_table,
+            "max_retries": max(0, int(max_retries)),
             "hover": {
                 "xyz": [pt["x"], pt["y"], z_hover],
                 "actual_xyz": ik_hover["actual_xyz"],
@@ -1415,73 +1446,142 @@ class RobotSkills:
         if not r1.get("ok"):
             return {"ok": False, "failed_step": "hover_and_open", "plan": plan, "trace": trace}
 
-        # Phase 2: Slow vertical descent to grasp height
-        r2 = self.move_arm_joints(
-            ik_grasp["target_pct"], side=side, speed_frac=approach_speed, wait=True
-        )
-        trace.append({"step": "descend", "ok": r2.get("ok"),
-                      "duration_s": r2.get("duration_s"), "message": r2.get("message")})
-        if not r2.get("ok"):
-            return {"ok": False, "failed_step": "descend", "plan": plan, "trace": trace}
+        total_attempts = 1 + max(0, int(max_retries))
+        last_check: dict[str, Any] = {}
+        for attempt in range(1, total_attempts + 1):
+            # Adaptive adjustment on retries: descend slightly deeper (clamped safely)
+            # and close slightly tighter so thin/shifted objects are still pinched.
+            if attempt == 1:
+                cur_grasp_cm = grasp_cm_safe
+                cur_grip_mm = float(grip_mm)
+                cur_ik = ik_grasp
+            else:
+                cur_grasp_cm = max(-0.8, grasp_cm_safe - (attempt - 1) * float(retry_step_cm))
+                cur_grip_mm = max(6.0, float(grip_mm) - (attempt - 1) * 2.5)
+                z_try = round(z_table + cur_grasp_cm / 100.0, 4)
+                cur_ik = urdf_tip_ik(
+                    (pt["x"], pt["y"], z_try),
+                    ik_hover["target_pct"],
+                    side=side,
+                    pitch_deg=pitch_deg,
+                )
+                if not cur_ik["ok"]:
+                    trace.append({
+                        "step": f"retry_{attempt}_plan",
+                        "ok": False,
+                        "message": f"重试深度 {cur_grasp_cm:.1f} cm 不可达，停止重试",
+                    })
+                    break
+                # Re-open at hover before next descent attempt
+                r_reopen = self.move_arm_joints(
+                    plan["hover"]["joints"], side=side, speed_frac=lift_speed, wait=True
+                )
+                trace.append({
+                    "step": f"retry_{attempt}_reopen",
+                    "ok": r_reopen.get("ok"),
+                    "grasp_cm": round(cur_grasp_cm, 2),
+                    "grip_mm": round(cur_grip_mm, 1),
+                    "duration_s": r_reopen.get("duration_s"),
+                })
+                if not r_reopen.get("ok"):
+                    return {"ok": False, "failed_step": f"retry_{attempt}_reopen",
+                            "attempts": attempt, "plan": plan, "trace": trace}
 
-        # Phase 3: Pinch close gripper (hardware torque limit 30% prevents crush)
-        r3 = self.set_gripper(grip_mm, side=side, speed_frac=min(gripper_speed, 0.38), wait=True)
-        trace.append({"step": "grasp", "ok": r3.get("ok"), "message": r3.get("message")})
-        if not r3.get("ok"):
-            return {"ok": False, "failed_step": "grasp", "plan": plan, "trace": trace}
-
-        # Phase 4: Proprioceptive grasp check (zero-latency, before lifting/carrying!)
-        # When an object sits between the jaws, the 30% torque limit stalls the
-        # jaw wider than commanded grip_mm and/or maintains non-zero gripper load.
-        st_grip = self.get_state()
-        grip_joint = next(
-            (j for j in (st_grip.get("joints") or []) if j["name"] == f"{side}_arm_gripper"),
-            {},
-        )
-        actual_mm = float((st_grip.get("arm") or {}).get("gripper_mm") or 0.0)
-        grip_load = float(grip_joint.get("load") or 0.0)
-        stall_gap_mm = round(actual_mm - float(grip_mm), 1)
-        grasp_verified = (stall_gap_mm >= 3.0) or (grip_load >= 40.0)
-        trace.append({
-            "step": "verify_grasp",
-            "ok": grasp_verified if verify_grasp else True,
-            "grasp_verified": grasp_verified,
-            "cmd_mm": float(grip_mm),
-            "actual_mm": round(actual_mm, 1),
-            "stall_gap_mm": stall_gap_mm,
-            "grip_load": grip_load,
-        })
-        if verify_grasp and not grasp_verified:
-            # Retreat safely to hover so we don't leave the arm on the table
-            self.move_arm_joints(
-                {**ik_hover["target_pct"], "gripper": open_pct},
-                side=side, speed_frac=lift_speed, wait=True,
+            # Phase 2: Slow vertical descent to grasp height
+            r2 = self.move_arm_joints(
+                cur_ik["target_pct"], side=side, speed_frac=approach_speed, wait=True
             )
+            trace.append({
+                "step": "descend" if attempt == 1 else f"retry_{attempt}_descend",
+                "ok": r2.get("ok"),
+                "attempt": attempt,
+                "grasp_cm": round(cur_grasp_cm, 2),
+                "duration_s": r2.get("duration_s"),
+                "message": r2.get("message"),
+            })
+            if not r2.get("ok"):
+                return {"ok": False, "failed_step": "descend", "attempts": attempt,
+                        "plan": plan, "trace": trace}
+
+            # Phase 3: Pinch close gripper (hardware torque limit 30% prevents crush)
+            r3 = self.set_gripper(
+                cur_grip_mm, side=side, speed_frac=min(gripper_speed, 0.38), wait=True
+            )
+            trace.append({
+                "step": "grasp" if attempt == 1 else f"retry_{attempt}_grasp",
+                "ok": r3.get("ok"),
+                "attempt": attempt,
+                "message": r3.get("message"),
+            })
+            if not r3.get("ok"):
+                return {"ok": False, "failed_step": "grasp", "attempts": attempt,
+                        "plan": plan, "trace": trace}
+
+            # Phase 4: Proprioceptive grasp check right after pinch
+            last_check = self._check_gripper_holding(side, cur_grip_mm)
+            grasp_verified = bool(last_check["holding"])
+            trace.append({
+                "step": "verify_grasp" if attempt == 1 else f"retry_{attempt}_verify_grasp",
+                "ok": grasp_verified if verify_grasp else True,
+                "attempt": attempt,
+                "grasp_verified": grasp_verified,
+                **{k: v for k, v in last_check.items() if k != "holding"},
+            })
+            if verify_grasp and not grasp_verified:
+                continue  # Try next deeper/tighter attempt
+
+            # Phase 5: Lift smoothly back to hover height
+            r4 = self.move_arm_joints(
+                ik_hover["target_pct"], side=side, speed_frac=lift_speed, wait=True
+            )
+            trace.append({
+                "step": "lift" if attempt == 1 else f"retry_{attempt}_lift",
+                "ok": r4.get("ok"),
+                "attempt": attempt,
+                "duration_s": r4.get("duration_s"),
+                "message": r4.get("message"),
+            })
+            if not r4.get("ok"):
+                return {"ok": False, "failed_step": "lift", "attempts": attempt,
+                        "plan": plan, "trace": trace}
+
+            # Phase 6: Post-lift retention check (catch slips during lift!)
+            hold_check = self._check_gripper_holding(side, cur_grip_mm)
+            hold_verified = bool(hold_check["holding"])
+            trace.append({
+                "step": "verify_hold" if attempt == 1 else f"retry_{attempt}_verify_hold",
+                "ok": hold_verified if verify_grasp else True,
+                "attempt": attempt,
+                "hold_verified": hold_verified,
+                **{k: v for k, v in hold_check.items() if k != "holding"},
+            })
+            if verify_grasp and not hold_verified:
+                last_check = hold_check
+                continue  # Object slipped during lift -> retry!
+
             return {
-                "ok": False,
-                "failed_step": "verify_grasp",
-                "grasp_verified": False,
-                "message": (
-                    f"未检测到夹住物体（目标 {grip_mm:.0f}mm / 实测 {actual_mm:.1f}mm，"
-                    f"负载 {grip_load:.0f}），已抬起中止，未继续空抓投篮"
-                ),
+                "ok": True,
+                "grasp_verified": grasp_verified and hold_verified,
+                "attempts": attempt,
                 "elapsed_s": round(time.monotonic() - t_start, 2),
                 "plan": plan,
                 "trace": trace,
             }
 
-        # Phase 5: Lift smoothly back to hover height
-        r4 = self.move_arm_joints(
-            ik_hover["target_pct"], side=side, speed_frac=lift_speed, wait=True
+        # All attempts exhausted without verified grasp: retreat safely to hover
+        self.move_arm_joints(
+            plan["hover"]["joints"], side=side, speed_frac=lift_speed, wait=True
         )
-        trace.append({"step": "lift", "ok": r4.get("ok"),
-                      "duration_s": r4.get("duration_s"), "message": r4.get("message")})
-        if not r4.get("ok"):
-            return {"ok": False, "failed_step": "lift", "plan": plan, "trace": trace}
-
         return {
-            "ok": True,
-            "grasp_verified": grasp_verified,
+            "ok": False,
+            "failed_step": "verify_grasp",
+            "grasp_verified": False,
+            "attempts": total_attempts,
+            "message": (
+                f"连续 {total_attempts} 次尝试均未检测到夹住物体"
+                f"（最后一次 目标 {last_check.get('cmd_mm')}mm / 实测 {last_check.get('actual_mm')}mm，"
+                f"负载 {last_check.get('grip_load')}），已抬起中止，未继续投篮"
+            ),
             "elapsed_s": round(time.monotonic() - t_start, 2),
             "plan": plan,
             "trace": trace,
@@ -1557,10 +1657,11 @@ class RobotSkills:
         transit_speed: float = DEFAULT_TRANSIT_SPEED,
         approach_speed: float = DEFAULT_APPROACH_SPEED,
         verify_grasp: bool = True,
+        max_retries: int = 2,
         return_home: bool = True,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """End-to-end System 1 atomic pick-from-table + verify + place-in-basket."""
+        """End-to-end System 1 atomic pick-from-table + verify/retry + place-in-basket."""
         t_start = time.monotonic()
         pick_res = self.pick_at_pixel(
             scene_name, u, v,
@@ -1573,6 +1674,7 @@ class RobotSkills:
             transit_speed=transit_speed,
             approach_speed=approach_speed,
             verify_grasp=verify_grasp,
+            max_retries=max_retries,
             dry_run=dry_run,
         )
         if not pick_res.get("ok"):
@@ -1749,6 +1851,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pk.add_argument("--pitch", type=float, default=-90.0)
     p_pk.add_argument("--transit-speed", type=float, default=DEFAULT_TRANSIT_SPEED)
     p_pk.add_argument("--approach-speed", type=float, default=DEFAULT_APPROACH_SPEED)
+    p_pk.add_argument("--max-retries", type=int, default=2, help="Auto adaptive grasp retries on air miss (default 2)")
     p_pk.add_argument("--no-verify", action="store_true", help="Skip proprioceptive grasp check")
     p_pk.add_argument("--dry-run", action="store_true")
 
@@ -1773,6 +1876,7 @@ def main(argv: list[str] | None = None) -> int:
     p_p2b.add_argument("--pitch", type=float, default=-90.0)
     p_p2b.add_argument("--transit-speed", type=float, default=DEFAULT_TRANSIT_SPEED)
     p_p2b.add_argument("--approach-speed", type=float, default=DEFAULT_APPROACH_SPEED)
+    p_p2b.add_argument("--max-retries", type=int, default=2, help="Auto adaptive grasp retries on air miss (default 2)")
     p_p2b.add_argument("--no-verify", action="store_true")
     p_p2b.add_argument("--no-home", action="store_true")
     p_p2b.add_argument("--dry-run", action="store_true")
@@ -1911,7 +2015,7 @@ def main(argv: list[str] | None = None) -> int:
             side=args.side, grip_mm=args.grip_mm, open_mm=args.open_mm,
             hover_cm=args.hover_cm, grasp_cm=args.grasp_cm, pitch_deg=args.pitch,
             transit_speed=args.transit_speed, approach_speed=args.approach_speed,
-            verify_grasp=not args.no_verify, dry_run=args.dry_run,
+            verify_grasp=not args.no_verify, max_retries=args.max_retries, dry_run=args.dry_run,
         )
     elif args.cmd == "place-basket":
         res = skills.place_in_basket(
@@ -1925,8 +2029,8 @@ def main(argv: list[str] | None = None) -> int:
             side=args.side, slot=args.slot, grip_mm=args.grip_mm, open_mm=args.open_mm,
             hover_cm=args.hover_cm, grasp_cm=args.grasp_cm, pitch_deg=args.pitch,
             transit_speed=args.transit_speed, approach_speed=args.approach_speed,
-            verify_grasp=not args.no_verify, return_home=not args.no_home,
-            dry_run=args.dry_run,
+            verify_grasp=not args.no_verify, max_retries=args.max_retries,
+            return_home=not args.no_home, dry_run=args.dry_run,
         )
     elif args.cmd == "push-pixels":
         res = skills.push_pixels(

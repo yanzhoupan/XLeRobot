@@ -77,8 +77,16 @@ Execution Policy:
 - Never guess if the target object is clearly not visible on the table; explain
   what you see instead of calling a manipulation tool blindly.
 - After receiving a multimodal `function_result` containing the post-execution
-  head-camera photo, inspect the image carefully and report clearly in Chinese
-  whether the task succeeded (e.g., object removed from table and inside basket).
+  head-camera photo, inspect BOTH the JSON result (`ok`, `grasp_verified`) AND
+  the image carefully:
+  * If `ok` is false (`grasp_verified=false`) OR the target object is STILL
+    sitting on the table in the post-execution photo (e.g., slipped or nudged),
+    DO NOT give up or pretend it succeeded — re-localize the object's updated
+    pixel `(u, v)` from the fresh photo, adjust `grasp_cm` / `grip_mm` / `side`
+    if needed, and retry the skill automatically!
+  * Only stop and report task completion in Chinese once the post-execution
+    photo visually confirms the object has been picked off the table and placed
+    in the basket (or a safety fault / unreachable workspace prevents retrying).
 """
 
 
@@ -311,7 +319,13 @@ def _compact_tool_result(res: dict[str, Any]) -> str:
     }
     if isinstance(res.get("pick"), dict):
         compact["pick_ok"] = res["pick"].get("ok")
+        compact["grasp_verified"] = res["pick"].get("grasp_verified")
+        compact["attempts"] = res["pick"].get("attempts")
+        compact["pick_message"] = res["pick"].get("message")
         compact["pick_plan"] = (res["pick"].get("plan") or {}).get("table_xy")
+    elif "grasp_verified" in res:
+        compact["grasp_verified"] = res.get("grasp_verified")
+        compact["attempts"] = res.get("attempts")
     if isinstance(res.get("place"), dict):
         compact["place_ok"] = res["place"].get("ok")
     if isinstance(res.get("plan"), dict):
@@ -330,7 +344,7 @@ def run_vlm_task(
     approach_speed: float = DEFAULT_APPROACH_SPEED,
     dry_run: bool = False,
     confirm: bool = False,
-    max_turns: int = 3,
+    max_turns: int = 4,
     work_dir: Path | None = None,
     input_image: Path | None = None,
 ) -> dict[str, Any]:
@@ -489,7 +503,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Gemini model (default {DEFAULT_MODEL})")
     parser.add_argument("--transit-speed", type=float, default=DEFAULT_TRANSIT_SPEED)
     parser.add_argument("--approach-speed", type=float, default=DEFAULT_APPROACH_SPEED)
-    parser.add_argument("--max-turns", type=int, default=3)
+    parser.add_argument("--max-turns", type=int, default=4)
     parser.add_argument("--dry-run", action="store_true", help="Ask VLM and plan IK without moving robot")
     parser.add_argument("--confirm", action="store_true", help="Prompt y/N before executing each skill")
     parser.add_argument("--image", default=None, help="Optional local JPEG instead of snapping Pi head camera")
