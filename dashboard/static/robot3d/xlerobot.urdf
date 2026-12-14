@@ -10,10 +10,12 @@
   </link>
 
   <link name="chassis">
-    <!-- 真机底盘（照 IMG_2586 全身图）：白色 IKEA RÅSKOG 三层推车 + 原厂脚轮；
-         红色 0.3.0 打印结构固定在顶层托盘上（见 top_base_link）。 -->
+    <!-- 真机底盘（照 IMG_2586 全身图 & 实时 HEAD 相机）：白色 IKEA RÅSKOG 三层推车 + 原厂脚轮；
+         红色 0.3.0 打印结构与双臂固定在顶层托盘**后半区**，空篮子在**前方（-X）**，
+         手臂与头相机朝 -X 越过空篮子向前伸出（x 相对上游 URDF 整体前移 -0.180 m，
+         保持 fixed_Base / desk_main 运动学坐标系不变）。 -->
     <visual>
-      <origin xyz="-0.01668 0.502 0.515" rpy="1.5708 0 0" />
+      <origin xyz="-0.19668 0.502 0.515" rpy="1.5708 0 0" />
       <geometry>
         <mesh filename="meshes/xlerobot/assets/raskogbody.stl" scale="0.0009 0.001 0.0009" />
       </geometry>
@@ -21,72 +23,62 @@
         <color rgba="0.93 0.93 0.91 1.0"/>
       </material>
     </visual>
-
-    <visual>
-      <origin xyz="0 0 0.33" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="meshes/xlerobot/assets/red_body.stl" scale="1 1 1" />
-      </geometry>
-      <material name="redbox_mat">
-        <color rgba="0.69 0.16 0.16 1.0"/>
-      </material>
-    </visual>
     <collision>
-      <origin xyz="0 0 -0.3" rpy="0 0 0" />
+      <origin xyz="-0.18 0 -0.3" rpy="0 0 0" />
       <geometry>
         <box size="0.3913 0.459 0.1" />
       </geometry>
     </collision>
     <collision>
-      <origin xyz="0 0 0.015" rpy="0 0 0" />
+      <origin xyz="-0.18 0 0.015" rpy="0 0 0" />
       <geometry>
         <box size="0.315 0.405 0.59" />
       </geometry>
     </collision>
     <collision>
-      <origin xyz="0 -0.216 0.06" rpy="0 0 0" />
+      <origin xyz="-0.18 -0.216 0.06" rpy="0 0 0" />
       <geometry>
         <box size="0.09 0.036 0.68" />
       </geometry>
     </collision>
     <collision>
-      <origin xyz="0 0.216 0.06" rpy="0 0 0" />
+      <origin xyz="-0.18 0.216 0.06" rpy="0 0 0" />
       <geometry>
         <box size="0.09 0.036 0.68" />
       </geometry>
     </collision>
     <collision>
-      <origin xyz="0.04 0.2 0.34" rpy="0 0 0" />
+      <origin xyz="-0.14 0.2 0.34" rpy="0 0 0" />
       <geometry>
         <box size="0.24 0.016 0.1" />
       </geometry>
     </collision>
     <collision>
-      <origin xyz="0.04 -0.2 0.34" rpy="0 0 0" />
+      <origin xyz="-0.14 -0.2 0.34" rpy="0 0 0" />
       <geometry>
         <box size="0.24 0.016 0.1" />
       </geometry>
     </collision>
     <collision>
-      <origin xyz="0.155 0 0.34" rpy="0 0 0" />
+      <origin xyz="-0.025 0 0.34" rpy="0 0 0" />
       <geometry>
         <box size="0.016 0.4 0.1" />
       </geometry>
     </collision>
     <collision>
-      <origin xyz="-0.04 0 0.34" rpy="0 0 0" />
+      <origin xyz="-0.22 0 0.34" rpy="0 0 0" />
       <geometry>
         <box size="0.016 0.4 0.1" />
       </geometry>
     </collision>
     <collision>
-      <origin xyz="0.15 -0.225 -0.35" rpy="0 0 0" />
+      <origin xyz="-0.03 -0.225 -0.35" rpy="0 0 0" />
       <geometry>
         <sphere radius="0.02" />
       </geometry>
     </collision>
     <collision>
-      <origin xyz="0.15 0.225 -0.35" rpy="0 0 0" />
+      <origin xyz="-0.03 0.225 -0.35" rpy="0 0 0" />
       <geometry>
         <sphere radius="0.02" />
       </geometry>
@@ -94,7 +86,7 @@
     <!-- RASKOG top tray: matches the visual top surface (world z .757-.775)
          so the arm cups sit on the same plane as the collision. -->
     <collision>
-      <origin xyz="-0.002 0 0.386" rpy="0 0 0" />
+      <origin xyz="-0.182 0 0.386" rpy="0 0 0" />
       <geometry>
         <box size="0.392 0.467 0.018" />
       </geometry>
@@ -113,7 +105,7 @@
 
   <link name="chassis_geom_1">
     <visual>
-      <origin xyz="-0.01668 0.502 0.515" rpy="1.5708 0 0" />
+      <origin xyz="-0.19668 0.502 0.515" rpy="1.5708 0 0" />
       <geometry>
         <mesh filename="meshes/xlerobot/assets/raskogwheel1.stl" scale="0.0009 0.001 0.0009" />
       </geometry>
@@ -130,7 +122,7 @@
 
   <link name="chassis_geom_2">
     <visual>
-      <origin xyz="-0.01668 0.502 0.515" rpy="1.5708 0 0" />
+      <origin xyz="-0.19668 0.502 0.515" rpy="1.5708 0 0" />
       <geometry>
         <mesh filename="meshes/xlerobot/assets/raskogwheel2.stl" scale="0.0009 0.001 0.0009" />
       </geometry>

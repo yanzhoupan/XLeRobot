@@ -187,7 +187,8 @@
   var MJ_HINGE_POS = [0, 0, -0.0015875];
   var MJ_WHEEL_OFFSET = [0, 0, 0.0174625];
   // MuJoCo chassis（世界 z=0.035，绕 z +90°）→ URDF chassis（世界 z=0.38，无旋转）
-  var MJ_CHASSIS_SHIFT = [0, 0, -0.345];
+  // 同步 RASKOG 车体相对上装前移 -0.180 m（使空篮子在双臂前方 -X、轮组居中在车体正下方）
+  var MJ_CHASSIS_SHIFT = [-0.180, 0, -0.345];
   var MJ_CHASSIS_EULER_Z = Math.PI / 2;
 
   // 高亮配色：选中件亮橙（强 emissive），其余件降饱和压暗
@@ -260,7 +261,7 @@
   }
 
   function fetchOk(url) {
-    return fetch(url, { credentials: 'same-origin' }).then(function (res) {
+    return fetch(url, { credentials: 'same-origin', cache: 'no-cache' }).then(function (res) {
       if (!res.ok) throw new Error('请求失败 ' + res.status + ' ' + res.statusText + ' @ ' + url);
       return res;
     });
@@ -640,14 +641,15 @@
               console.warn('[Robot3D] 部分网格加载失败（已跳过）：\n' + failures.join('\n'));
             }
           }
-          self._buildScene();
-          self._ready = true;
-          // 目视对齐表：进页面就用上（localStorage 里持久化的那份）
+          // 目视对齐表：在 _buildScene() 之前加载，确保默认姿态和 bbox 取景从首帧就生效
           try {
             self._trim = {};
             var savedTrim = Robot3D.loadTrim();
             Object.keys(savedTrim).forEach(function (k) { self._trim[k] = savedTrim[k]; });
           } catch (_) { self._trim = self._trim || {}; }
+          self._buildScene();
+          self._ready = true;
+          self._syncAllArcTrims();
           self._progress(1, 1, '就绪');
           if (self._pendingJoints) {
             var pending = self._pendingJoints;
@@ -901,7 +903,8 @@
     if (!cal || !isNum(cal.range_min) || !isNum(cal.range_max)) {
       // 没有标定数据时退化为 raw 0..4095 线性映射到 URDF 限位
       var span = urdfSpan || 2 * Math.PI;
-      return clamp(urdfMid + (raw - 2047.5) * span / 4095, lo, hi);
+      var clampedFallback = clamp(urdfMid + (raw - 2047.5) * span / 4095, lo, hi);
+      return this._applyTrim(rec.lrName, clampedFallback, lo, hi);
     }
     var calMin = cal.range_min;
     var calMax = cal.range_max;
@@ -911,7 +914,10 @@
     var angle = (calSpan <= 0 || urdfSpan <= 0)
       ? urdfMid
       : urdfMid + (rawAdj - calMid) * urdfSpan / calSpan;
-    return clamp(this._applyTrim(rec.lrName, angle, lo, hi), lo, hi);
+    // 先把标定行程钳在 URDF 限位 [lo, hi] 内，再叠加 trim.deg 零点偏移；
+    // 绝不能在 _applyTrim 之后再 clamp 到 [lo, hi]，否则 ±90°/±180° 偏移会被截断锁死。
+    var clamped = clamp(angle, lo, hi);
+    return this._applyTrim(rec.lrName, clamped, lo, hi);
   };
 
   /* ---------------- 5.4b 目视对齐（trim） ----------------
@@ -955,6 +961,27 @@
     return copy;
   };
 
+  Robot3D.prototype._trimRadFor = function (lrName) {
+    if (!lrName || !this._trim || !this._trim[lrName]) return 0;
+    var deg = this._trim[lrName].deg;
+    return isNum(deg) ? deg * Math.PI / 180 : 0;
+  };
+
+  Robot3D.prototype._syncArcTrim = function (rec) {
+    if (!rec || !rec.arc || !rec.arc.group) return;
+    var trimRad = this._trimRadFor(rec.lrName);
+    rec.arc.trimRad = trimRad;
+    rec.arc.group.quaternion.setFromAxisAngle(rec.axis, trimRad);
+    this._updateArcNeedle(rec.arc, rec.current);
+  };
+
+  Robot3D.prototype._syncAllArcTrims = function () {
+    var self = this;
+    (this._movableJoints || []).forEach(function (rec) {
+      self._syncArcTrim(rec);
+    });
+  };
+
   /** 把对齐表应用到某个 viewer（不改全局）。 */
   Robot3D.prototype._applyTrimTable = function (table) {
     this._trim = {};
@@ -965,6 +992,7 @@
       if (!isNum(t.deg) && typeof t.invert !== 'boolean') return;
       self._trim[k] = { deg: isNum(t.deg) ? t.deg : 0, invert: !!t.invert };
     });
+    this._syncAllArcTrims();
     if (this._lastRaw) this.setJoints(this._lastRaw);
     return this;
   };
@@ -1290,9 +1318,10 @@
 
   Robot3D.prototype._updateArcNeedle = function (arc, angle) {
     if (!arc || !arc.needleGroup) return;
+    var localAngle = angle - (isNum(arc.trimRad) ? arc.trimRad : 0);
     var dir = arc.u.clone()
-      .multiplyScalar(Math.cos(angle))
-      .addScaledVector(arc.v, Math.sin(angle))
+      .multiplyScalar(Math.cos(localAngle))
+      .addScaledVector(arc.v, Math.sin(localAngle))
       .normalize();
     arc.needleGroup.position.copy(dir).multiplyScalar(arc.radius);
     arc.needleGroup.quaternion.set(0, 0, 0, 1);
@@ -2215,26 +2244,23 @@
 
   /* ---- 目视对齐表：全局单例，跨 viewer / 跨刷新 ---- */
   Robot3D._viewers = [];
-  Robot3D.TRIM_KEY = 'xlerobot.robot3d.trim.v2';
+  Robot3D.TRIM_KEY = 'xlerobot.robot3d.trim.v3';
   Robot3D._trimTable = null;
 
-  /* 出厂默认对齐（厂家实测得到的“方向修正”，不是用户调出来的猜测）：
-   * 真机停在 home 位时，两只手臂是折叠的、手腕向后翻、爪子朝空中；
-   * 但 URDF 的 wrist_flex 正方向朝下，实时画面会把爪子折进托盘。
-   * 因此左右腕部俯仰默认反向；其余关节方向与 URDF 一致，不偏移。
+  /* 出厂默认对齐（按真机照片 IMG_2585/IMG_2586 + arm_kinematics / urdf_kin 实测推导）：
+   * 1. 肩部回转（pan）：URDF 零位两臂向车体两侧平伸（左臂 -Y、右臂 +Y），实机 50% 朝正前（-X）；
+   *    且实机 pan 增大时两臂俯视均为顺时针，与 URDF (0,0,-1) 轴一致，故仅加 ±90° 零点偏移。
+   * 2. 肩部抬升（lift）：实机 0%（home）上臂向后平折、100% 向前下方伸展；
+   *    URDF 方向相反（lo=-15° 向前下、hi=+196° 向后平折），只需反转（invert:true），不需偏移。
+   * 3. 肘部 / 腕部俯仰 / 腕部回转 / 夹爪：肩部方向修正后，URDF 与真机方向和零位完全一致。
+   * 4. 头部：pan 零位朝正前（-X）；tilt 实机 home 73% 略向下看约 20°。
    * 用户自己的调整（localStorage）会覆盖这里的默认值。 */
   Robot3D.DEFAULT_TRIM = {
-    // ---- 以下按真机照片（IMG_2585 / IMG_2586）标定 ----
-    // 肩部抬升：真机 home 位两条上臂是朝上的，URDF 零位是水平外张，
-    // 实测偏移 180° 后上臂方向 (0, ±0.29, 0.96)，与照片一致。
-    left_arm_shoulder_lift: { deg: -180, invert: false },
-    right_arm_shoulder_lift: { deg: -180, invert: false },
-    // 腕部俯仰：真机是手腕向后翻、爪子朝空中；URDF 正方向朝下，反向。
-    left_arm_wrist_flex: { deg: 0, invert: true },
-    right_arm_wrist_flex: { deg: 0, invert: true },
-    // 头部偏航：URDF 零位就是朝车头前方（-x），不要再加 180°。
+    left_arm_shoulder_pan: { deg: 90, invert: false },
+    right_arm_shoulder_pan: { deg: -90, invert: false },
+    left_arm_shoulder_lift: { deg: 0, invert: true },
+    right_arm_shoulder_lift: { deg: 0, invert: true },
     head_motor_1: { deg: 0, invert: false },
-    // 头部俯仰：真机镜头朝前略向下约 20°；反向 + 30° 偏移后方向 (-0.93, 0.10, -0.35)。
     head_motor_2: { deg: 30, invert: true }
   };
 

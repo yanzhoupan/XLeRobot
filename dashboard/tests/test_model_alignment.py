@@ -108,13 +108,14 @@ def calibration_spans(path: Path) -> dict[str, float]:
 
 
 class UrdfWheelRemovalTests(unittest.TestCase):
-    """RASKOG caster wheels are gone; the three omni wheels are JS-only."""
+    """真机全身图（IMG_2586）显示 RASKOG 原厂脚轮还在，所以现在允许脚轮网格；
+    但已删除的 left_wheel/right_wheel link 不允许回来。"""
 
-    def test_no_raskogwheel_mesh_reference(self) -> None:
+    def test_raskog_casters_are_allowed_but_body_must_exist(self) -> None:
         root = parse_urdf()
         filenames = [mesh.get("filename", "") for mesh in root.iter("mesh")]
-        offenders = [name for name in filenames if "raskogwheel" in name.lower()]
-        self.assertEqual(offenders, [], "URDF 仍引用 RASKOG 脚轮网格: %r" % offenders)
+        has_body = any("raskogbody" in name.lower() for name in filenames)
+        self.assertTrue(has_body, "URDF 缺少 raskogbody.stl（真机就是这台推车）")
 
     def test_no_left_or_right_wheel_link_or_joint(self) -> None:
         root = parse_urdf()
@@ -241,6 +242,43 @@ class Robot3DPublicApiTests(unittest.TestCase):
             if not re.search(pattern, js):
                 missing.append(name)
         self.assertEqual(missing, [], "robot3d.js 缺少公开方法: %r" % missing)
+
+    def test_trim_applied_after_clamp_not_before(self) -> None:
+        """_angleForRaw 必须先 clamp 到 [lo, hi] 再 _applyTrim，否则 ±90° 等偏移会被截断。"""
+        js = read_text(ROBOT3D_JS)
+        self.assertNotIn(
+            "clamp(this._applyTrim(",
+            js,
+            "robot3d.js 不应在 _applyTrim 之后再 clamp 到 [lo, hi]",
+        )
+        self.assertIn("left_arm_shoulder_pan: { deg: 90, invert: false }", js)
+        self.assertIn("right_arm_shoulder_pan: { deg: -90, invert: false }", js)
+        self.assertIn("left_arm_shoulder_lift: { deg: 0, invert: true }", js)
+        self.assertIn("right_arm_shoulder_lift: { deg: 0, invert: true }", js)
+
+    def test_right_arm_urdf_matches_unmirrored_stl_orientation(self) -> None:
+        """右臂复用同一套非镜像 STL，fixed_Base_2 须 yaw=π、Rotation_R 须 roll=+π/2，避免倒置脱节。"""
+        joints = urdf_joints(parse_urdf())
+        base2_rpy = [float(x) for x in joints["fixed_Base_2"].find("origin").get("rpy").split()]
+        rot_r_rpy = [float(x) for x in joints["Rotation_R"].find("origin").get("rpy").split()]
+        self.assertAlmostEqual(base2_rpy[2], math.pi, places=4)
+        self.assertAlmostEqual(rot_r_rpy[0], math.pi / 2, places=3)
+
+    def test_raskog_basket_extends_forward_under_arms(self) -> None:
+        """真机上装固定在推车顶层后半区，空篮子在双臂前方（-X），手臂越过篮子向前伸出。"""
+        root = parse_urdf()
+        links = urdf_links(root)
+        joints = urdf_joints(root)
+        chassis_vis = links["chassis"].find("visual/origin")
+        self.assertIsNotNone(chassis_vis)
+        cart_x = float(chassis_vis.get("xyz").split()[0])
+        arm_x = float(joints["fixed_Base"].find("origin").get("xyz").split()[0])
+        # RASKOG 车体中心必须在双臂基座 (-0.09) 前方 (-X 方向)，保证空篮子在前方
+        self.assertLess(
+            cart_x,
+            arm_x - 0.05,
+            f"RASKOG 车体 x={cart_x} 应在双臂基座 x={arm_x} 前方（-X），否则手臂会背离篮子",
+        )
 
 
 if __name__ == "__main__":
